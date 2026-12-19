@@ -1688,12 +1688,10 @@ final class PanelViewController: NSViewController {
             meta.addArrangedSubview(amount)
         }
 
-        if let remaining = window?.remainingPercent {
-            let bar = QuotaBarView()
-            bar.value = remaining
-            bar.isMuted = false
-            bar.isUnavailable = window?.isUsable == false
-            bar.heightAnchor.constraint(equalToConstant: 6).isActive = true
+        if let window, window.remainingPercent != nil {
+            let bar = NSHostingView(rootView: QuotaBar(window: window, observedAt: state.detailAccount?.usage?.fetchedAt))
+            bar.sizingOptions = []
+            bar.heightAnchor.constraint(equalToConstant: 10).isActive = true
             container.addArrangedSubview(bar)
             bar.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
         }
@@ -3627,12 +3625,7 @@ final class PanelViewController: NSViewController {
     private func resetText(_ window: QuotaWindow?) -> String {
         guard let window else { return "" }
         let detail = window.detailText ?? ""
-        var date = window.resetAt
-        if date == nil, let seconds = window.resetAfterSeconds, seconds.isFinite,
-           let observed = state.detailAccount?.usage?.fetchedAt {
-            date = observed.addingTimeInterval(seconds)
-        }
-        guard let date else { return detail }
+        guard let date = window.resetDate(observedAt: state.detailAccount?.usage?.fetchedAt) else { return detail }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "MM-dd HH:mm"
@@ -3917,43 +3910,5 @@ final class RequestBarsView: NSView {
                 yRadius: 1.5
             ).fill()
         }
-    }
-}
-
-final class QuotaBarView: NSView {
-    var value: Double = 0 {
-        didSet { needsDisplay = true }
-    }
-    var isMuted = false {
-        didSet { needsDisplay = true }
-    }
-    var isUnavailable = false {
-        didSet { needsDisplay = true }
-    }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: 120, height: 6)
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds
-        let radius = rect.height / 2
-        NSColor.tertiaryLabelColor.withAlphaComponent(0.25).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-
-        guard !isMuted else { return }
-        let clamped = max(0, min(100, value))
-        let fillWidth = rect.width * CGFloat(clamped / 100)
-        guard fillWidth > 0 else { return }
-        barColor(for: clamped).setFill()
-        let fillRect = NSRect(x: rect.minX, y: rect.minY, width: fillWidth, height: rect.height)
-        NSBezierPath(roundedRect: fillRect, xRadius: radius, yRadius: radius).fill()
-    }
-
-    private func barColor(for value: Double) -> NSColor {
-        if isUnavailable { return .systemRed }
-        if value <= 15 { return .systemRed }
-        if value <= 35 { return .systemOrange }
-        return .systemTeal
     }
 }

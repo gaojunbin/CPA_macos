@@ -261,12 +261,22 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
 }
 
 public struct QuotaWindow: Equatable, Sendable {
+    public enum Period: Equatable, Sendable {
+        case seconds(TimeInterval)
+        case monthly
+
+        static let fiveHours = Self.seconds(18_000)
+        static let daily = Self.seconds(86_400)
+        static let weekly = Self.seconds(604_800)
+    }
+
     public let id: String
     public let label: String
     public let usedPercent: Double?
     public let remainingPercent: Double?
     public let resetAfterSeconds: Double?
     public let resetAt: Date?
+    public let period: Period?
     public let displayValue: String?
     public let amountText: String?
     public let detailText: String?
@@ -279,6 +289,7 @@ public struct QuotaWindow: Equatable, Sendable {
         remainingPercent: Double?,
         resetAfterSeconds: Double?,
         resetAt: Date?,
+        period: Period? = nil,
         displayValue: String? = nil,
         amountText: String? = nil,
         detailText: String? = nil,
@@ -290,10 +301,40 @@ public struct QuotaWindow: Equatable, Sendable {
         self.remainingPercent = remainingPercent
         self.resetAfterSeconds = resetAfterSeconds
         self.resetAt = resetAt
+        self.period = period
         self.displayValue = displayValue
         self.amountText = amountText
         self.detailText = detailText
         self.isUsable = isUsable
+    }
+
+    /// Relative resets count from the original observation, even when a cached window is reopened.
+    public func resetDate(observedAt: Date?) -> Date? {
+        if let resetAt, resetAt.timeIntervalSince1970.isFinite, resetAt.timeIntervalSince1970 > 0 {
+            return resetAt
+        }
+        guard let observedAt, let seconds = resetAfterSeconds, seconds.isFinite, seconds >= 0 else { return nil }
+        return observedAt.addingTimeInterval(seconds)
+    }
+
+    /// The pace marker follows the clock independently of the reported balance.
+    public func elapsedFraction(at date: Date, observedAt: Date? = nil) -> Double? {
+        guard let period, let end = resetDate(observedAt: observedAt) else { return nil }
+        let remaining = end.timeIntervalSince(date)
+        guard remaining.isFinite, remaining >= 0 else { return nil }
+
+        let duration: TimeInterval
+        switch period {
+        case .seconds(let seconds):
+            duration = seconds
+        case .monthly:
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .gmt
+            guard let start = calendar.date(byAdding: .month, value: -1, to: end) else { return nil }
+            duration = end.timeIntervalSince(start)
+        }
+        guard duration.isFinite, duration > 0 else { return nil }
+        return max(0, 1 - remaining / duration)
     }
 
     public var isExhausted: Bool {

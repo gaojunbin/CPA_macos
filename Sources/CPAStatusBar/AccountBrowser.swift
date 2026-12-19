@@ -26,7 +26,76 @@ private extension AccountQuota {
         guard let window = overviewWindow, let remaining = window.remainingPercent else {
             return identity + status + " · 暂无额度数据"
         }
-        return "\(identity)\(status) · \(window.label)剩余 \(displayPercent(remaining))"
+        let pace = window.elapsedFraction(at: .now, observedAt: usage?.fetchedAt)
+        let hint = pace == nil ? "" : " · \(QuotaPaceMark.hint)"
+        return "\(identity)\(status) · \(window.label)剩余 \(displayPercent(remaining))\(hint)"
+    }
+}
+
+private func quotaTint(_ remaining: Double) -> Color {
+    if remaining <= 15 { return .red }
+    if remaining <= 35 { return .orange }
+    return .teal
+}
+
+/// Keep the clock local to the marker so a minute tick never reloads the account or its models.
+private struct QuotaPaceMark: View {
+    static let hint = "灰色表示已用额度，黑线表示周期已过时间"
+    let window: QuotaWindow
+    let observedAt: Date?
+    var ringWidth: CGFloat? = nil
+
+    var body: some View {
+        if window.period != nil, window.resetDate(observedAt: observedAt) != nil {
+            TimelineView(.everyMinute) { _ in
+                // The first scheduled date is the start of this minute. Use the actual opening time.
+                if let elapsed = window.elapsedFraction(at: .now, observedAt: observedAt) {
+                    GeometryReader { geometry in
+                        let size = geometry.size
+                        if let ringWidth {
+                            tick(height: ringWidth)
+                                .offset(y: (ringWidth - size.height) / 2)
+                                .rotationEffect(.degrees(elapsed * 360))
+                                .position(x: size.width / 2, y: size.height / 2)
+                        } else {
+                            let x = max(1, min(size.width - 1, size.width * elapsed))
+                            tick(height: size.height).position(x: x, y: size.height / 2)
+                        }
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func tick(height: CGFloat) -> some View {
+        Capsule()
+            .fill(.black)
+            .frame(width: 2, height: height + 2)
+            .background(Capsule().fill(.white.opacity(0.85)).padding(-0.75))
+    }
+}
+
+struct QuotaBar: View {
+    let window: QuotaWindow
+    let observedAt: Date?
+
+    var body: some View {
+        if let remaining = window.remainingPercent {
+            GeometryReader { geometry in
+                Capsule()
+                    .fill(Color.primary.opacity(0.14))
+                    .overlay(alignment: .trailing) {
+                        Capsule()
+                            .fill(window.isUsable == false ? Color.red : quotaTint(remaining))
+                            .frame(width: geometry.size.width * max(0, min(1, remaining / 100)))
+                    }
+            }
+            .frame(height: 6)
+            .overlay { QuotaPaceMark(window: window, observedAt: observedAt) }
+            .help(window.elapsedFraction(at: .now, observedAt: observedAt) == nil ? "" : QuotaPaceMark.hint)
+        }
     }
 }
 
@@ -38,13 +107,6 @@ private struct QuotaRing: View {
         account.overviewWindow?.remainingPercent
     }
 
-    private var tint: Color {
-        guard let remaining else { return .secondary }
-        if remaining <= 15 { return .red }
-        if remaining <= 35 { return .orange }
-        return .teal
-    }
-
     private var value: String {
         guard let remaining else { return "—" }
         if remaining > 0 && remaining < 1 { return "<1%" }
@@ -54,13 +116,16 @@ private struct QuotaRing: View {
     var body: some View {
         let width = size * 0.095
         ZStack {
-            Circle().strokeBorder(tint.opacity(0.17), lineWidth: width)
+            Circle().strokeBorder(Color.primary.opacity(0.14), lineWidth: width)
             if let remaining, remaining > 0 {
                 Circle()
                     .inset(by: width / 2)
-                    .trim(from: 0, to: remaining / 100)
-                    .stroke(tint.gradient, style: StrokeStyle(lineWidth: width, lineCap: .round))
+                    .trim(from: 1 - remaining / 100, to: 1)
+                    .stroke(quotaTint(remaining).gradient, style: StrokeStyle(lineWidth: width, lineCap: .round))
                     .rotationEffect(.degrees(-90))
+            }
+            if let window = account.overviewWindow {
+                QuotaPaceMark(window: window, observedAt: account.usage?.fetchedAt, ringWidth: width)
             }
             Text(value)
                 .font(.system(size: size * 0.235, weight: .semibold, design: .rounded))

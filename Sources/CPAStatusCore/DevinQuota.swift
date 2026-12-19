@@ -29,20 +29,22 @@ public struct DevinQuota: Decodable, Equatable, Sendable {
     public func usage(now: Date = Date()) -> UsageSnapshot {
         UsageSnapshot(
             planType: plan,
-            primary: window(id: "devin-daily", label: "每日额度", remaining: dailyRemaining, reset: dailyReset, now: now),
-            weekly: window(id: "devin-weekly", label: "每周额度", remaining: weeklyRemaining, reset: weeklyReset, now: now),
+            primary: window(id: "devin-daily", label: "每日额度", period: .daily, remaining: dailyRemaining, reset: dailyReset, now: now),
+            weekly: window(id: "devin-weekly", label: "每周额度", period: .weekly, remaining: weeklyRemaining, reset: weeklyReset, now: now),
             rawStatus: "server_observation",
             fetchedAt: observedAt ?? now,
             observation: .server(observedAt)
         )
     }
 
-    private func window(id: String, label: String, remaining: Double?, reset: Date?, now: Date) -> QuotaWindow? {
+    private func window(
+        id: String, label: String, period: QuotaWindow.Period, remaining: Double?, reset: Date?, now: Date
+    ) -> QuotaWindow? {
         guard let remaining else { return nil }
         if let reset, reset <= now { return nil }
         return QuotaWindow(
             id: id, label: label, usedPercent: 100 - remaining, remainingPercent: remaining,
-            resetAfterSeconds: nil, resetAt: reset
+            resetAfterSeconds: nil, resetAt: reset, period: period
         )
     }
 
