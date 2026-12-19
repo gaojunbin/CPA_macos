@@ -70,7 +70,7 @@ public enum UsageParser {
         guard remaining != nil || resetAt != nil else { return nil }
         let window = QuotaWindow(
             id: "google-ultra-monthly", label: "每月额度", usedPercent: 100 - (remaining ?? 0),
-            remainingPercent: remaining ?? 0, resetAfterSeconds: nil, resetAt: resetAt
+            remainingPercent: remaining ?? 0, resetAfterSeconds: nil, resetAt: resetAt, period: .monthly
         )
         return UsageSnapshot(planType: nil, primary: window, weekly: nil, rawStatus: nil)
     }
@@ -94,7 +94,7 @@ public enum UsageParser {
         let window = QuotaWindow(
             id: "copilot-premium", label: "高级请求", usedPercent: 100 - remaining,
             remainingPercent: remaining, resetAfterSeconds: nil,
-            resetAt: dateValue(root["quota_reset_date"], now: Date()), amountText: amount
+            resetAt: dateValue(root["quota_reset_date"], now: Date()), period: .monthly, amountText: amount
         )
         return UsageSnapshot(planType: firstString(root["copilot_plan"]), primary: window, weekly: nil, rawStatus: nil)
     }
@@ -114,7 +114,8 @@ public enum UsageParser {
             guard remaining != nil || reset != nil else { return nil }
             return QuotaWindow(
                 id: "devin-" + period, label: label, usedPercent: remaining.map { 100 - $0 },
-                remainingPercent: remaining, resetAfterSeconds: nil, resetAt: reset
+                remainingPercent: remaining, resetAfterSeconds: nil, resetAt: reset,
+                period: period == "daily" ? .daily : .weekly
             )
         }
         let usage = UsageSnapshot(
@@ -182,13 +183,17 @@ public enum UsageParser {
         var windows: [QuotaWindow] = []
         if let usage {
             let rolling = firstDictionary(usage["window"]) ?? [:]
-            let minutes = numberValue(rolling["window_duration_mins"]).flatMap { $0 > 0 ? Int($0) : nil }
+            let minutes = integerValue(rolling["window_duration_mins"]).flatMap { $0 > 0 ? $0 : nil }
             let durationText = minutes.map { $0 % 60 == 0 ? "\($0 / 60) 小时周期" : "\($0) 分钟周期" }
-            windows.append(buildMetaWindow(id: "meta-window", label: "周期额度", raw: rolling, durationText: durationText, now: now))
+            windows.append(buildMetaWindow(
+                id: "meta-window", label: "周期额度", raw: rolling,
+                period: minutes.map { .seconds(Double($0) * 60) }, durationText: durationText, now: now
+            ))
             windows.append(buildMetaWindow(
                 id: "meta-weekly",
                 label: "每周额度",
                 raw: firstDictionary(usage["weekly"]) ?? [:],
+                period: .weekly,
                 durationText: nil,
                 now: now
             ))
@@ -207,6 +212,7 @@ public enum UsageParser {
         id: String,
         label: String,
         raw: [String: Any],
+        period: QuotaWindow.Period?,
         durationText: String?,
         now: Date
     ) -> QuotaWindow {
@@ -221,6 +227,7 @@ public enum UsageParser {
             remainingPercent: remaining,
             resetAfterSeconds: nil,
             resetAt: resetAt,
+            period: period,
             displayValue: displayPercent(remaining),
             detailText: detailParts.isEmpty ? nil : detailParts.joined(separator: " · "),
             isUsable: remaining.map { $0 > 0 }
@@ -363,7 +370,7 @@ public enum UsageParser {
                     return (index, bucket)
                 }
                 .sorted { lhs, rhs in
-                    let orderDifference = antigravityBucketOrder(lhs.1) - antigravityBucketOrder(rhs.1)
+                    let orderDifference = antigravityBucketTiming(lhs.1).order - antigravityBucketTiming(rhs.1).order
                     if orderDifference != 0 {
                         return orderDifference < 0
                     }
@@ -374,7 +381,7 @@ public enum UsageParser {
             // Upstream keeps a full 5h bucket at 1.0 while the group's weekly limit is exhausted,
             // but that 5h allowance cannot be used until the weekly window resets.
             let weeklyExhausted = orderedBuckets.contains { _, bucket in
-                antigravityBucketOrder(bucket) == 1 && (fractionOrPercentFractionValue(firstValue(
+                antigravityBucketTiming(bucket).order == 1 && (fractionOrPercentFractionValue(firstValue(
                     bucket["remainingFraction"],
                     bucket["remaining_fraction"]
                 )) ?? 1) <= 0
@@ -404,7 +411,8 @@ public enum UsageParser {
                 let remainingPercent = normalizedFraction * 100
                 let groupID = stableIdentifier(groupLabel, fallback: "quota-group-\(groupIndex + 1)")
                 let bucketID = stableIdentifier(rawBucketID, fallback: "bucket-\(bucketIndex + 1)")
-                let blockedByWeekly = weeklyExhausted && antigravityBucketOrder(bucket) == 0
+                let period = antigravityBucketTiming(bucket).period
+                let blockedByWeekly = weeklyExhausted && period == .fiveHours
                 let detailParts = uniqueNonEmptyStrings([
                     window,
                     displayShortDate(resetAt) ?? rawResetTime,
@@ -418,6 +426,7 @@ public enum UsageParser {
                     remainingPercent: remainingPercent,
                     resetAfterSeconds: nil,
                     resetAt: resetAt,
+                    period: period,
                     displayValue: displayPercent(remainingPercent),
                     detailText: detailParts.isEmpty ? nil : detailParts.joined(separator: " · "),
                     isUsable: remainingPercent > 0 && !blockedByWeekly
@@ -428,14 +437,20 @@ public enum UsageParser {
         return windows
     }
 
-    private static func antigravityBucketOrder(_ bucket: [String: Any]) -> Int {
+    private static func antigravityBucketTiming(_ bucket: [String: Any]) -> (order: Int, period: QuotaWindow.Period?) {
         switch firstString(bucket["window"])?.lowercased() {
         case "5h", "five-hour", "five_hour":
-            return 0
+            return (0, .fiveHours)
         case "weekly", "week":
-            return 1
+            return (1, .weekly)
+        case "7d":
+            return (2, .weekly)
+        case "daily", "day", "24h":
+            return (2, .daily)
+        case "monthly", "month":
+            return (2, .monthly)
         default:
-            return 2
+            return (2, nil)
         }
     }
 
@@ -704,6 +719,7 @@ public enum UsageParser {
             windows.append(buildClaudeWindow(
                 id: "claude-\(definition.id)",
                 label: definition.label,
+                period: definition.key == "five_hour" ? .fiveHours : .weekly,
                 used: numberValue(raw["utilization"]),
                 rawReset: firstValue(raw["resets_at"], raw["resetsAt"]),
                 now: now
@@ -713,6 +729,7 @@ public enum UsageParser {
             windows.append(buildClaudeWindow(
                 id: "claude-seven-day-fable",
                 label: "7 天 Fable 5",
+                period: .weekly,
                 used: numberValue(fableLimit["percent"]),
                 rawReset: firstValue(fableLimit["resets_at"], fableLimit["resetsAt"]),
                 now: now
@@ -739,7 +756,9 @@ public enum UsageParser {
         )
     }
 
-    private static func buildClaudeWindow(id: String, label: String, used rawUsed: Double?, rawReset: Any?, now: Date) -> QuotaWindow {
+    private static func buildClaudeWindow(
+        id: String, label: String, period: QuotaWindow.Period? = nil, used rawUsed: Double?, rawReset: Any?, now: Date
+    ) -> QuotaWindow {
         let used = rawUsed.map { clamp($0, min: 0, max: 100) }
         let resetAt = dateValue(rawReset, now: now)
         return QuotaWindow(
@@ -749,6 +768,7 @@ public enum UsageParser {
             remainingPercent: used.map { clamp(100 - $0, min: 0, max: 100) },
             resetAfterSeconds: nil,
             resetAt: resetAt,
+            period: period,
             displayValue: used.map { displayPercent(clamp(100 - $0, min: 0, max: 100)) },
             detailText: displayShortDate(resetAt),
             isUsable: used.map { $0 < 100 }
@@ -908,15 +928,17 @@ public enum UsageParser {
                     continue
                 }
                 let raw = firstDictionary(item["detail"]) ?? item
-                let label = kimiLimitLabel(item: item, raw: raw, index: index)
-                if let window = buildKimiWindow(id: "kimi-limit-\(index)", raw: raw, fallbackLabel: label, now: now) {
+                let limit = kimiLimitInfo(item: item, raw: raw, index: index)
+                if let window = buildKimiWindow(
+                    id: "kimi-limit-\(index)", raw: raw, fallbackLabel: limit.label, period: limit.period, now: now
+                ) {
                     windows.append(window)
                 }
             }
         }
 
         if let usage = firstDictionary(root["usage"]),
-           let window = buildKimiWindow(id: "kimi-summary", raw: usage, fallbackLabel: "周限额", now: now) {
+           let window = buildKimiWindow(id: "kimi-summary", raw: usage, fallbackLabel: "周限额", period: .weekly, now: now) {
             windows.append(window)
         }
 
@@ -924,7 +946,7 @@ public enum UsageParser {
         if let monthlyTotal, let ratio = numberValue(monthlyTotal["used_ratio"]), (0...1).contains(ratio) {
             var raw: [String: Any] = ["used": Int((ratio * 100).rounded()), "limit": 100]
             raw["reset_time"] = monthlyTotal["reset_time"]
-            if let window = buildKimiWindow(id: "kimi-monthly", raw: raw, fallbackLabel: "月限额", now: now) {
+            if let window = buildKimiWindow(id: "kimi-monthly", raw: raw, fallbackLabel: "月限额", period: .monthly, now: now) {
                 windows.append(window)
             }
         }
@@ -939,7 +961,9 @@ public enum UsageParser {
         )
     }
 
-    private static func buildKimiWindow(id: String, raw: [String: Any], fallbackLabel: String, now: Date) -> QuotaWindow? {
+    private static func buildKimiWindow(
+        id: String, raw: [String: Any], fallbackLabel: String, period: QuotaWindow.Period?, now: Date
+    ) -> QuotaWindow? {
         let limit = integerValue(raw["limit"])
         var used = integerValue(raw["used"])
         if used == nil, let remaining = integerValue(raw["remaining"]), let limit {
@@ -973,6 +997,7 @@ public enum UsageParser {
             remainingPercent: remainingPercent,
             resetAfterSeconds: nil,
             resetAt: reset,
+            period: period,
             displayValue: displayPercent(remainingPercent),
             amountText: limitValue > 0 ? "\(Int(usedValue)) / \(Int(limitValue))" : nil,
             detailText: reset.map { date in
@@ -983,36 +1008,34 @@ public enum UsageParser {
         )
     }
 
-    private static func kimiLimitLabel(item: [String: Any], raw: [String: Any], index: Int) -> String {
-        if let label = firstString(item["name"], item["title"], item["scope"], raw["name"], raw["title"], raw["scope"]) {
-            return label
-        }
+    private static func kimiLimitInfo(
+        item: [String: Any], raw: [String: Any], index: Int
+    ) -> (label: String, period: QuotaWindow.Period?) {
+        let label = firstString(item["name"], item["title"], item["scope"], raw["name"], raw["title"], raw["scope"])
         let window = firstDictionary(item["window"]) ?? [:]
-        let duration = integerValue(firstValue(window["duration"], item["duration"], raw["duration"]))
-        let unit = firstString(firstValue(window["timeUnit"], window["time_unit"], item["timeUnit"], raw["timeUnit"]))
-        if let duration, duration > 0 {
-            return "\(displayKimiDuration(duration, unit: unit))限额"
+        guard let duration = integerValue(firstValue(window["duration"], item["duration"], raw["duration"])), duration > 0 else {
+            return (label ?? "限额 #\(index + 1)", nil)
         }
-        return "限额 #\(index + 1)"
-    }
-
-    /// Kimi sends protobuf enum names such as `TIME_UNIT_MINUTE`; a missing unit means minutes.
-    private static func displayKimiDuration(_ duration: Int, unit: String?) -> String {
-        var normalized = unit?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        // Kimi sends protobuf enum names such as TIME_UNIT_MINUTE. A missing unit means minutes.
+        let unit = firstString(
+            window["timeUnit"], window["time_unit"], item["timeUnit"], item["time_unit"], raw["timeUnit"], raw["time_unit"]
+        )
+        var normalized = unit?.uppercased() ?? ""
         if normalized.hasPrefix("TIME_UNIT_") {
             normalized.removeFirst("TIME_UNIT_".count)
         }
         switch normalized {
         case "SECOND", "SECONDS":
-            return "\(duration)秒"
+            return (label ?? "\(duration)秒限额", .seconds(Double(duration)))
         case "HOUR", "HOURS":
-            return "\(duration)小时"
+            return (label ?? "\(duration)小时限额", .seconds(Double(duration) * 3_600))
         case "DAY", "DAYS":
-            return "\(duration)天"
+            return (label ?? "\(duration)天限额", .seconds(Double(duration) * 86_400))
         case "WEEK", "WEEKS":
-            return "\(duration)周"
+            return (label ?? "\(duration)周限额", .seconds(Double(duration) * 604_800))
         default:
-            return duration % 60 == 0 ? "\(duration / 60)小时" : "\(duration)分钟"
+            let text = duration % 60 == 0 ? "\(duration / 60)小时" : "\(duration)分钟"
+            return (label ?? "\(text)限额", .seconds(Double(duration) * 60))
         }
     }
 
@@ -1127,6 +1150,7 @@ public enum UsageParser {
             config["billing_period_end"]
         )
         let resetAt = rawReset.flatMap { dateValue($0, now: now) }
+        let start = dateValue(firstValue(period["start"], config["billingPeriodStart"], config["billing_period_start"]), now: now)
         let rawWeeklyUsed = xaiUsagePercent(
             in: config,
             keys: ["creditUsagePercent", "credit_usage_percent"],
@@ -1143,6 +1167,7 @@ public enum UsageParser {
                 remainingPercent: weeklyRemaining,
                 resetAfterSeconds: nil,
                 resetAt: resetAt,
+                period: xaiPeriod(start: start, end: resetAt, fallback: .weekly),
                 displayValue: displayPercent(weeklyRemaining),
                 amountText: weeklyUsed.map { "已用 \(displayPercent($0))" },
                 detailText: displayShortDate(resetAt) ?? rawReset,
@@ -1199,6 +1224,9 @@ public enum UsageParser {
         guard hasXAIMonthlyData(config) else {
             return []
         }
+        let start = dateValue(firstValue(config["billingPeriodStart"], config["billing_period_start"]), now: now)
+        let resetAt = billingPeriodEnd.flatMap { dateValue($0, now: now) }
+        let period = xaiPeriod(start: start, end: resetAt, fallback: .monthly)
 
         var windows: [QuotaWindow] = []
         let payAsYouGoEnabled = (onDemandCap ?? 0) > 0
@@ -1225,7 +1253,8 @@ public enum UsageParser {
             usedPercent: payAsYouGoUsedPercent,
             remainingPercent: payAsYouGoRemainingPercent,
             resetAfterSeconds: nil,
-            resetAt: nil,
+            resetAt: payAsYouGoRemainingPercent == nil ? nil : resetAt,
+            period: period,
             displayValue: payAsYouGoRemainingPercent.map { displayPercent($0) }
                 ?? (payAsYouGoEnabled ? "已启用" : "未启用"),
             amountText: payAsYouGoAmount,
@@ -1254,7 +1283,6 @@ public enum UsageParser {
             usedPercent = nil
             remainingPercent = nil
         }
-        let resetAt = billingPeriodEnd.flatMap { dateValue($0, now: now) }
         windows.append(QuotaWindow(
             id: "xai-monthly-credits",
             label: "月度积分",
@@ -1262,6 +1290,7 @@ public enum UsageParser {
             remainingPercent: remainingPercent,
             resetAfterSeconds: nil,
             resetAt: resetAt,
+            period: period,
             displayValue: remainingPercent.map { displayPercent($0) }
                 ?? usedPercent.map { "已用 \(displayPercent($0))" },
             amountText: xaiAmount(usedCents: includedUsed, limitCents: monthlyLimit),
@@ -1270,6 +1299,13 @@ public enum UsageParser {
         ))
 
         return windows
+    }
+
+    private static func xaiPeriod(
+        start: Date?, end: Date?, fallback: QuotaWindow.Period
+    ) -> QuotaWindow.Period {
+        guard let start, let end, start < end else { return fallback }
+        return .seconds(end.timeIntervalSince(start))
     }
 
     private static func xaiUsagePercent(
@@ -1326,6 +1362,7 @@ public enum UsageParser {
             primary: buildWindow(
                 id: "code-5h",
                 label: "5h",
+                defaultPeriod: .fiveHours,
                 raw: classified.fiveHour,
                 exhaustedHint: exhaustedHint,
                 now: now
@@ -1333,6 +1370,7 @@ public enum UsageParser {
             weekly: buildWindow(
                 id: secondaryIsMonthly ? "code-monthly" : "code-7d",
                 label: secondaryIsMonthly ? "月度限额" : "7d",
+                defaultPeriod: .weekly,
                 raw: classified.secondary,
                 exhaustedHint: exhaustedHint,
                 now: now
@@ -1406,6 +1444,7 @@ public enum UsageParser {
         if let primary = buildWindow(
             id: "code-review-5h",
             label: "代码审查 5h",
+            defaultPeriod: .fiveHours,
             raw: classified.fiveHour,
             exhaustedHint: exhaustedHint,
             now: now
@@ -1416,6 +1455,7 @@ public enum UsageParser {
         if let secondary = buildWindow(
             id: secondaryIsMonthly ? "code-review-monthly" : "code-review-7d",
             label: secondaryIsMonthly ? "代码审查月度限额" : "代码审查周限额",
+            defaultPeriod: .weekly,
             raw: classified.secondary,
             exhaustedHint: exhaustedHint,
             now: now
@@ -1503,6 +1543,7 @@ public enum UsageParser {
             if let primary = buildWindow(
                 id: "\(name)-5h",
                 label: "\(name) 5h",
+                defaultPeriod: .fiveHours,
                 raw: firstDictionary(rateLimit["primary_window"], rateLimit["primaryWindow"]),
                 exhaustedHint: exhaustedHint,
                 now: now
@@ -1514,6 +1555,7 @@ public enum UsageParser {
             if let weekly = buildWindow(
                 id: "\(name)-\(secondaryIsMonthly ? "monthly" : "7d")",
                 label: secondaryIsMonthly ? "\(name) 月度限额" : "\(name) 7d",
+                defaultPeriod: .weekly,
                 raw: secondaryRaw,
                 exhaustedHint: exhaustedHint,
                 now: now
@@ -1527,6 +1569,7 @@ public enum UsageParser {
     private static func buildWindow(
         id: String,
         label: String,
+        defaultPeriod: QuotaWindow.Period,
         raw: [String: Any]?,
         exhaustedHint: Bool,
         now: Date
@@ -1561,7 +1604,8 @@ public enum UsageParser {
             usedPercent: normalizedUsed,
             remainingPercent: normalizedRemaining,
             resetAfterSeconds: resetAfter,
-            resetAt: resetAt
+            resetAt: resetAt,
+            period: codexWindowDuration(raw).map(QuotaWindow.Period.seconds) ?? defaultPeriod
         )
     }
 
@@ -1576,6 +1620,7 @@ public enum UsageParser {
         let resetSeconds = firstNumberInPairs(pairs, matching: [
             "reset_after_seconds", "resetafterseconds", "retry_after", "retryafter"
         ])
+        let duration = firstNumberInPairs(pairs, matching: ["limit_window_seconds", "limitwindowseconds"])
         let resetAt = firstValueInPairs(pairs, matching: ["reset_at", "resetat", "reset_time", "resettime"])
             .flatMap { dateValue($0, now: now) }
         let status = firstStringInPairs(pairs, matching: ["status", "code", "message", "error"])
@@ -1606,7 +1651,8 @@ public enum UsageParser {
             usedPercent: normalizedUsed,
             remainingPercent: normalizedRemaining,
             resetAfterSeconds: resetSeconds,
-            resetAt: resetAt
+            resetAt: resetAt,
+            period: duration.map(QuotaWindow.Period.seconds)
         )
         return UsageSnapshot(
             planType: firstStringInPairs(pairs, matching: ["plan_type", "plantype", "plan"]),

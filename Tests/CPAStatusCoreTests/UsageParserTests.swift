@@ -38,6 +38,48 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(snapshot.primary?.resetAfterSeconds, 1200)
     }
 
+    func testQuotaPaceAdvancesWithoutRefetchingTheBalance() throws {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        let snapshot = try XCTUnwrap(UsageParser.parse("""
+        {
+          "rate_limit": {
+            "primary_window": { "used_percent": 35, "limit_window_seconds": 18000, "reset_after_seconds": 18000 },
+            "secondary_window": { "usedPercent": 100, "limitWindowSeconds": 604800, "resetAt": 1800604800, "resetAfterSeconds": 60 }
+          }
+        }
+        """, now: start))
+        let session = try XCTUnwrap(snapshot.primary)
+        let week = try XCTUnwrap(snapshot.weekly)
+        for (hours, expected) in [(0.0, 0.0), (1, 0.2), (4, 0.8), (5, 1)] {
+            let time = start.addingTimeInterval(hours * 3_600)
+            let progress = try XCTUnwrap(session.elapsedFraction(at: time, observedAt: snapshot.fetchedAt))
+            XCTAssertEqual(progress, expected, accuracy: 0.000_001)
+        }
+        XCTAssertEqual(week.elapsedFraction(at: start.addingTimeInterval(3.5 * 86_400), observedAt: start), 0.5)
+        XCTAssertEqual(session.remainingPercent, 65)
+        XCTAssertEqual(week.remainingPercent, 0)
+        XCTAssertNil(session.elapsedFraction(at: start.addingTimeInterval(18_001), observedAt: start))
+        XCTAssertNil(session.elapsedFraction(at: start))
+    }
+
+    func testQuotaPaceRequiresValidTimingAndUsesTheActualPeriod() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func pace(_ body: String) throws -> Double? {
+            let window = try XCTUnwrap(UsageParser.parse(body, now: now)?.primary)
+            return window.elapsedFraction(at: now, observedAt: now)
+        }
+        XCTAssertNil(try pace(#"{"remaining_percent":80,"reset_at":1800003600}"#))
+        XCTAssertNil(try pace(#"{"rate_limit":{"primary_window":{"used_percent":20}}}"#))
+        XCTAssertNil(try pace(#"{"rate_limit":{"primary_window":{"limit_window_seconds":0,"reset_after_seconds":60}}}"#))
+        XCTAssertNil(try pace(#"{"rate_limit":{"primary_window":{"used_percent":20,"reset_after_seconds":-60}}}"#))
+        XCTAssertEqual(try pace(#"{"rate_limit":{"primary_window":{"used_percent":20,"reset_at":0,"reset_after_seconds":9000}}}"#), 0.5)
+        XCTAssertEqual(try pace(#"{"rateLimit":{"primaryWindow":{"limitWindowSeconds":7200,"resetAfterSeconds":3600}}}"#), 0.5)
+
+        let monthly = try XCTUnwrap(UsageParser.googleUltra(["remainingPercentage": 50, "resetTime": "2028-03-01T00:00:00Z"])?.primary)
+        let midFebruary = try XCTUnwrap(ISO8601DateFormatter().date(from: "2028-02-15T12:00:00Z"))
+        XCTAssertEqual(monthly.elapsedFraction(at: midFebruary), 0.5)
+    }
+
     func testParsesCodexCreditBalanceOnlyForPlainDecimalsOrUnlimited() throws {
         func creditWindow(_ credits: String) throws -> QuotaWindow? {
             let body = #"{"rate_limit":{"primary_window":{"used_percent":10,"limit_window_seconds":18000}},"credits":"# + credits + "}"
@@ -175,6 +217,7 @@ final class UsageParserTests: XCTestCase {
             "Agent Models · Weekly"
         ])
         XCTAssertEqual(snapshot.additionalWindows[0].remainingPercent, 62.5)
+        XCTAssertEqual(snapshot.additionalWindows.map(\.period), [.fiveHours, .weekly])
         XCTAssertEqual(snapshot.additionalWindows[0].usedPercent, 37.5)
         XCTAssertNotNil(snapshot.additionalWindows[0].resetAt)
         XCTAssertTrue(snapshot.additionalWindows[0].detailText?.contains("5h") == true)
@@ -258,6 +301,7 @@ final class UsageParserTests: XCTestCase {
         let snapshot = try XCTUnwrap(UsageParser.parse(body))
         XCTAssertEqual(snapshot.planType, "专业版")
         XCTAssertEqual(snapshot.additionalWindows.map(\.label), ["5 小时限额", "7 天 Opus", "额外用量"])
+        XCTAssertEqual(snapshot.additionalWindows.map(\.period), [.fiveHours, .weekly, nil])
         XCTAssertEqual(snapshot.additionalWindows.first?.remainingPercent, 75)
         XCTAssertEqual(snapshot.additionalWindows.first?.detailText, try localResetTime("2026-05-27T17:31:04Z"))
         XCTAssertEqual(snapshot.additionalWindows.last?.displayValue, "已启用")
@@ -391,6 +435,7 @@ final class UsageParserTests: XCTestCase {
 
         let snapshot = try XCTUnwrap(UsageParser.parse(body))
         XCTAssertEqual(snapshot.additionalWindows.map(\.label), ["5小时限额", "90分钟限额", "2周限额", "月限额"])
+        XCTAssertEqual(snapshot.additionalWindows.map(\.period), [.fiveHours, .seconds(5_400), .seconds(1_209_600), .monthly])
         XCTAssertEqual(snapshot.additionalWindows.first?.remainingPercent, 95)
         XCTAssertEqual(snapshot.additionalWindows.first?.detailText?.hasSuffix("后重置"), true)
         let monthly = try XCTUnwrap(snapshot.additionalWindows.last)
@@ -449,6 +494,7 @@ final class UsageParserTests: XCTestCase {
               "used": { "val": 2500 },
               "onDemandCap": { "val": 5000 },
               "onDemandUsed": { "val": 1000 },
+              "billingPeriodStart": "2026-07-02T00:00:00Z",
               "billingPeriodEnd": "2026-08-01T00:00:00Z"
             }
           }
@@ -464,6 +510,7 @@ final class UsageParserTests: XCTestCase {
             "月度积分"
         ])
         XCTAssertEqual(snapshot.additionalWindows[0].remainingPercent, 65)
+        XCTAssertEqual(snapshot.additionalWindows[0].period, .weekly)
         // Product rows break down the shared weekly credits instead of acting as separate allowances.
         XCTAssertEqual(snapshot.additionalWindows[1].usedPercent, 80)
         XCTAssertNil(snapshot.additionalWindows[1].remainingPercent)
@@ -476,6 +523,9 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(snapshot.additionalWindows[3].amountText, "已用 $10.00 / 封顶 $50.00")
         XCTAssertEqual(snapshot.additionalWindows[4].remainingPercent, 75)
         XCTAssertEqual(snapshot.additionalWindows[4].amountText, "$25.00 / $100.00")
+        let midBillingPeriod = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-07-17T00:00:00Z"))
+        XCTAssertEqual(snapshot.additionalWindows[3].elapsedFraction(at: midBillingPeriod), 0.5)
+        XCTAssertEqual(snapshot.additionalWindows[4].elapsedFraction(at: midBillingPeriod), 0.5)
     }
 
     func testParsesCodexCodeReviewMonthlyAdditionalAndResetCredits() throws {
@@ -527,6 +577,8 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(snapshot.planType, "team")
         XCTAssertEqual(snapshot.primary?.remainingPercent, 90)
         XCTAssertEqual(snapshot.weekly?.label, "月度限额")
+        XCTAssertEqual(snapshot.weekly?.period, .seconds(2_678_400))
+        XCTAssertEqual(snapshot.additionalWindows.map(\.period), [.fiveHours, .seconds(2_419_200), .fiveHours, .weekly, nil])
         XCTAssertEqual(snapshot.weekly?.remainingPercent, 80)
         XCTAssertEqual(snapshot.additionalWindows.map(\.label), [
             "代码审查 5h",

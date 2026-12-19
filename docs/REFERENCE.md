@@ -39,6 +39,8 @@ Quota requests follow the management web UI's current contracts and client ident
 
 The menu bar shows the healthy account and channel count over the total. Click it to see one ring per account, grouped by provider. Each ring shows the remaining weekly quota, even when a shorter window such as 5h is also reported. Accounts without a weekly percentage show their first reported percentage instead. A dash means there is no percentage to display. Hover for the account name and period.
 
+On rings and detail bars, gray shows usage and color shows the remaining balance. A black tick tracks elapsed time from the left edge of a bar or clockwise from twelve o'clock on a ring. If gray extends past the tick, usage is ahead of an even pace. The tick updates every minute when the period and reset time are known and disappears after the window expires.
+
 Click a ring to open its account in a resizable window, a provider heading to filter the list, or **查看全部账号** to browse all providers. Search by account or plan. The detail pane shows quota windows, reset dates and countdowns, request counts, models, and account information. Refreshing an account also updates its ring.
 
 CLIProxyAPI substitutes `$TOKEN$` on the server for providers that use its inference credential. Copilot and Meta require separate authorization values from the credential file. Those values stay local to the request and are excluded from snapshots.
