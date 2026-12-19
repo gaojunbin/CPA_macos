@@ -43,16 +43,8 @@ extension QuotaWindow {
         "code-7d", "claude-seven-day", "xai-weekly-credits", "devin-weekly", "kimi-summary", "meta-weekly"
     ]
 
+    /// Antigravity names its buckets after the server's quota groups, so its weekly buckets match by period.
     var isWeeklyQuota: Bool {
-        if Self.weeklyQuotaIDs.contains(id) {
-            return true
-        }
-        // Antigravity names its buckets after the server's quota groups, so weekly buckets match by text.
-        guard id.hasPrefix("antigravity-") else {
-            return false
-        }
-        let text = [id, label, detailText ?? ""].joined(separator: " ").lowercased()
-            .replacingOccurrences(of: "_", with: "-")
-        return ["week", "7d", "7 day", "7-day", "seven day", "seven-day"].contains { text.contains($0) }
+        Self.weeklyQuotaIDs.contains(id) || (id.hasPrefix("antigravity-") && period == .weekly)
     }
 }
