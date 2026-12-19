@@ -37,7 +37,9 @@ Quota requests follow the management web UI's current contracts and client ident
 - Grok merges weekly credits with monthly and on-demand billing using the current Grok CLI version; per-product rows are a breakdown of the shared weekly credits, not separate allowances.
 - Meta reads the Muse quota endpoint with the credential's persisted `dca:` token (never the LLM key) and keeps only plan, rolling-window, and weekly usage. Missing usage stays unknown.
 
-The menu bar shows the healthy account and channel count over the total. Click it to see one ring per account, grouped by provider. Each ring shows the remaining weekly quota, even when a shorter window such as 5h is also reported. Accounts without a weekly percentage show their first reported percentage instead. A dash means there is no percentage to display. Hover for the account name and period.
+The menu bar shows the healthy account and channel count over the total. Click it to see one ring per account, grouped by provider. Each ring shows the remaining weekly quota, even when a shorter window such as 5h is also reported. Accounts without a weekly percentage show their first reported percentage instead. A dash means there is no percentage to display.
+
+When all accounts with a provider share a plan, its name appears beside the provider. Mixed groups show the plan below each ring and **未知** for missing plans. Groups with no plan data omit the labels. Hover over a ring or its label to see the account, full plan name, and quota period.
 
 On rings and detail bars, gray shows usage and color shows the remaining balance. A black tick tracks elapsed time from the left edge of a bar or clockwise from twelve o'clock on a ring. If gray extends past the tick, usage is ahead of an even pace. The tick updates every minute when the period and reset time are known and disappears after the window expires.
 
