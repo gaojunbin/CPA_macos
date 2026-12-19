@@ -3,7 +3,7 @@ import CPAStatusCore
 import SwiftUI
 
 /// The same credential can appear under different names and sharing a filename is allowed.
-private struct AccountKey: Hashable {
+struct AccountKey: Hashable {
     let provider: String
     let credential: String
     let index: String
@@ -287,14 +287,30 @@ struct QuotaOverview: View {
 }
 
 @MainActor
-private final class AccountDirectory: ObservableObject {
-    @Published var snapshot: PoolSnapshot
+final class AccountDirectory: ObservableObject {
+    @Published private(set) var snapshot: PoolSnapshot?
     @Published var provider: String?
     @Published var query = ""
     @Published var selection: AccountKey?
 
-    init(snapshot: PoolSnapshot) {
+    /// Opens on a provider or an account and clears an earlier search.
+    func show(provider: String?, account: AccountQuota?) {
+        query = ""
+        self.provider = provider
+        selection = account?.browserKey
+    }
+
+    func update(_ snapshot: PoolSnapshot?) {
         self.snapshot = snapshot
+        if let provider, snapshot?.providers.contains(where: { $0.id == provider }) != true {
+            self.provider = nil
+        }
+    }
+
+    /// Another service starts with an empty browser.
+    func reset() {
+        show(provider: nil, account: nil)
+        snapshot = nil
     }
 
     struct Group: Identifiable {
@@ -305,7 +321,7 @@ private final class AccountDirectory: ObservableObject {
 
     var groups: [Group] {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return snapshot.providers.compactMap { pool in
+        return (snapshot?.providers ?? []).compactMap { pool in
             if let provider, provider != pool.id { return nil }
             let matches = pool.accounts.filter { account in
                 if text.isEmpty { return true }
@@ -332,50 +348,7 @@ private final class AccountDirectory: ObservableObject {
     }
 }
 
-@MainActor
-final class AccountWindow: NSWindow {
-    private let directory: AccountDirectory
-
-    init(snapshot: PoolSnapshot, serviceName: String, settings: AppSettings, onRefresh: @escaping (AccountQuota) -> Void) {
-        directory = AccountDirectory(snapshot: snapshot)
-        super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered, defer: false
-        )
-        isReleasedWhenClosed = false
-        title = "\(serviceName) · 账号详情"
-        let browser = NSHostingController(rootView: AccountBrowser(
-            directory: directory, settings: settings
-        ) { [weak self] refreshed in
-            guard let self, self.isVisible || self.isMiniaturized else { return }
-            onRefresh(refreshed)
-        }.frame(minWidth: 740, minHeight: 490))
-        browser.sizingOptions = .minSize
-        contentViewController = browser
-        setContentSize(NSSize(width: 900, height: 650))
-        center()
-        setFrameAutosaveName("CPAAccountBrowser")
-    }
-
-    func present(provider: String?, account: AccountQuota?) {
-        directory.query = ""
-        directory.provider = provider
-        directory.selection = account?.browserKey
-        if isMiniaturized { deminiaturize(nil) }
-        makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-    }
-
-    func update(_ snapshot: PoolSnapshot) {
-        directory.snapshot = snapshot
-        if let provider = directory.provider, !snapshot.providers.contains(where: { $0.id == provider }) {
-            directory.provider = nil
-        }
-    }
-}
-
-private struct AccountBrowser: View {
+struct AccountBrowser: View {
     @ObservedObject var directory: AccountDirectory
     let settings: AppSettings
     let onRefresh: (AccountQuota) -> Void
@@ -391,7 +364,7 @@ private struct AccountBrowser: View {
                     .padding(.horizontal, 12)
                 Picker("服务商", selection: $directory.provider) {
                     Text("全部服务商").tag(String?.none)
-                    ForEach(directory.snapshot.providers) { pool in
+                    ForEach(directory.snapshot?.providers ?? []) { pool in
                         Text(pool.provider.displayName).tag(Optional(pool.id))
                     }
                 }
@@ -455,7 +428,7 @@ private struct AccountBrowser: View {
     }
 }
 
-/// Reuse the native detail cards, model inspection and copy actions in the window.
+/// Reuse the native detail cards, model inspection and copy actions in the main window.
 private struct AccountDetailPanel: NSViewControllerRepresentable {
     let account: AccountQuota
     let settings: AppSettings

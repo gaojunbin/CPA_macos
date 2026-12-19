@@ -37,9 +37,10 @@ public struct AppRelease: Decodable, Sendable {
     public let draft: Bool
     public let prerelease: Bool
     public let assets: [Asset]
+    public let body: String?
     enum CodingKeys: String, CodingKey {
         case tagName = "tag_name"
-        case draft, prerelease, assets
+        case draft, prerelease, assets, body
     }
 
     public func update(after current: AppVersion) throws -> AppUpdate? {
@@ -55,7 +56,8 @@ public struct AppRelease: Decodable, Sendable {
               Self.isRepositoryAsset(asset.browserDownloadURL, tag: tagName, name: name) else {
             throw AppUpdateError.invalidRelease
         }
-        return AppUpdate(version: version, asset: asset, sha256: hash)
+        let notes = body?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return AppUpdate(version: version, asset: asset, sha256: hash, notes: notes?.isEmpty == false ? notes : nil)
     }
 
     private static func isRepositoryAsset(_ url: URL, tag: String, name: String) -> Bool {
@@ -69,6 +71,8 @@ public struct AppUpdate: Sendable {
     public let version: AppVersion
     public let asset: AppRelease.Asset
     public let sha256: String
+    /// The release notes, shown before the user installs the update.
+    public let notes: String?
 }
 
 public enum AppUpdateError: Error, LocalizedError {

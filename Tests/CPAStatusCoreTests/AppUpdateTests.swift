@@ -37,6 +37,12 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertNil(try fixture(prerelease: true).update(after: version("1.3.1")))
     }
 
+    func testUpdateCarriesTrimmedReleaseNotes() throws {
+        XCTAssertEqual(try fixture(notes: "\n- Faster quota refresh.\n").update(after: version("1.3.1"))?.notes, "- Faster quota refresh.")
+        XCTAssertNil(try fixture(notes: " \n").update(after: version("1.3.1"))?.notes)
+        XCTAssertNil(try fixture().update(after: version("1.3.1"))?.notes)
+    }
+
     func testRejectsUnverifiedOrForeignAssets() throws {
         for digest in [nil, "", "sha256:bad", "md5:" + String(repeating: "a", count: 64)] as [String?] {
             XCTAssertThrowsError(try fixture(digest: digest).update(after: version("1.3.1")))
@@ -105,10 +111,11 @@ final class AppUpdateTests: XCTestCase {
     private func fixture(draft: Bool = false, prerelease: Bool = false,
                          digest: String? = "sha256:" + String(repeating: "a", count: 64),
                          url: String = "https://github.com/gaojunbin/CPA_macos/releases/download/v1.4.0/CPA-1.4.0-macOS.zip",
-                         size: Int = 1_000) throws -> AppRelease {
+                         size: Int = 1_000, notes: String? = nil) throws -> AppRelease {
         var asset: [String: Any] = ["name": "CPA-1.4.0-macOS.zip", "size": size, "browser_download_url": url]
         if let digest { asset["digest"] = digest }
-        let object: [String: Any] = ["tag_name": "v1.4.0", "draft": draft, "prerelease": prerelease, "assets": [asset]]
+        var object: [String: Any] = ["tag_name": "v1.4.0", "draft": draft, "prerelease": prerelease, "assets": [asset]]
+        object["body"] = notes
         return try JSONDecoder().decode(AppRelease.self, from: JSONSerialization.data(withJSONObject: object))
     }
 

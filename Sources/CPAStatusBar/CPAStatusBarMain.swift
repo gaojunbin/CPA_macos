@@ -25,11 +25,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private let controller = PanelViewController()
-    private var accountWindow: AccountWindow?
+    private let updates = AppUpdateController()
+    private lazy var mainModel = MainModel(updates: updates)
+    private var mainWindow: MainWindow?
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = 0
     private var timer: Timer?
-    private let updates = AppUpdateController()
 
     private var selectedProfile: ServiceProfile? {
         profiles.first { $0.id == selectedID }
@@ -44,19 +45,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        MainMenu.install()
         loadProfiles()
         configureStatusItem()
         configurePopover()
-        syncControllerState()
-        controller.state.screen = isConfigured ? .dashboard : .services
+        configureMainModel()
+        syncState()
         controller.render()
-        controller.updates = updates
+        // A manual update installs from its dialog; automatic updates wait until CPA is idle.
         updates.canRestart = { [weak self] in
-            guard let self, !self.popover.isShown, self.accountWindow == nil else { return false }
-            switch self.controller.state.screen {
-            case .serviceEditor, .addAccount, .apiKeys: return false
-            default: return true
-            }
+            guard let self else { return false }
+            return !self.popover.isShown && self.mainWindow == nil
         }
         updates.start()
 
@@ -65,7 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             restartTimer()
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                self.showPopover(screen: .services, refreshWhenVisible: false)
+                self.showMain(.services)
             }
         }
     }
@@ -74,6 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updates.stop()
         refreshTask?.cancel()
         timer?.invalidate()
+        mainModel.resetPanels()
     }
 
     private func loadProfiles() {
@@ -85,10 +85,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func syncControllerState() {
+    private func syncState() {
         controller.state.profiles = profiles
         controller.state.selectedID = selectedID
         controller.state.settings = settings
+        mainModel.sync(profiles: profiles, selectedID: selectedID, settings: controller.state.settings)
+    }
+
+    /// Shows the current snapshot in the menu bar, the popover and the main window.
+    private func publishState() {
+        mainModel.sync(
+            snapshot: controller.state.snapshot,
+            isLoading: controller.state.isLoading,
+            errorMessage: controller.state.errorMessage
+        )
+        controller.render()
+        updateStatusTitle()
     }
 
     private func configureStatusItem() {
@@ -111,38 +123,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if self?.popover.contentSize != size { self?.popover.contentSize = size }
         }
         controller.onOpenAccounts = { [weak self] provider, account in
-            self?.showAccounts(provider: provider, account: account)
+            self?.showMain(.accounts, provider: provider, account: account)
+        }
+        controller.onOpenMain = { [weak self] section in
+            self?.showMain(section)
         }
         controller.onRefresh = { [weak self] in
             self?.refresh()
         }
-        controller.onOpenServices = { [weak self] in
-            self?.showServices()
-        }
-        controller.onCloseServices = { [weak self] in
-            guard let self else { return }
-            if self.isConfigured {
-                self.controller.state.screen = .dashboard
-                self.controller.state.errorMessage = nil
-                self.controller.render()
-            }
-        }
         controller.onSelectProfile = { [weak self] id in
             self?.selectProfile(id)
         }
-        controller.onSaveProfile = { [weak self] draft in
-            self?.saveProfile(draft)
-        }
-        controller.onDeleteProfile = { [weak self] id in
-            self?.deleteProfile(id)
+        controller.onCheckForUpdates = { [weak self] in
+            self?.popover.performClose(nil)
+            self?.updates.checkForUpdates()
         }
         controller.onQuit = {
             NSApp.terminate(nil)
         }
-        controller.onHoldOpen = { [weak self] hold in
-            // `.applicationDefined` keeps the popover up while the user is in the browser;
-            // `.transient` restores the normal click-outside-to-close behavior afterwards.
-            self?.popover.behavior = hold ? .applicationDefined : .transient
+    }
+
+    private func configureMainModel() {
+        mainModel.onRefresh = { [weak self] in
+            self?.refresh()
+        }
+        mainModel.onSelectProfile = { [weak self] id in
+            self?.selectProfile(id)
+        }
+        mainModel.onSaveProfile = { [weak self] draft in
+            self?.saveProfile(draft)
+        }
+        mainModel.onDeleteProfile = { [weak self] id in
+            self?.deleteProfile(id)
+        }
+        mainModel.onAccountRefreshed = { [weak self] account, connection in
+            self?.accountRefreshed(account, connection: connection)
         }
     }
 
@@ -151,46 +166,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             popover.performClose(nil)
             return
         }
-        showPopover(screen: isConfigured ? .dashboard : .services, refreshWhenVisible: isConfigured)
+        showPopover()
     }
 
-    private func showPopover(screen: PanelScreen, refreshWhenVisible: Bool) {
-        controller.state.screen = screen
-        syncControllerState()
+    private func showPopover() {
+        syncState()
         controller.render()
         guard let button = statusItem.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
-        if refreshWhenVisible && refreshTask == nil {
+        if isConfigured && refreshTask == nil {
             refresh()
         }
     }
 
-    private func showAccounts(provider: String?, account: AccountQuota?) {
-        guard let profile = selectedProfile, let snapshot = controller.state.snapshot else { return }
+    /// Opens the main window on a section, or where it was left when `section` is nil.
+    private func showMain(_ section: MainSection?, provider: String? = nil, account: AccountQuota? = nil) {
         popover.performClose(nil)
-        if accountWindow == nil {
-            let connection = controller.state.settings
-            let window = AccountWindow(snapshot: snapshot, serviceName: profile.name, settings: connection) { [weak self] refreshed in
-                guard let self, self.selectedID == profile.id, self.controller.state.settings == connection,
-                      let current = self.controller.state.snapshot else { return }
-                let updated = current.replacing(refreshed)
-                self.snapshotCache[profile.id] = updated
-                self.controller.state.snapshot = updated
-                self.accountWindow?.update(updated)
-                if self.controller.state.screen == .dashboard { self.controller.render() }
-                self.updateStatusTitle()
-            }
-            window.delegate = self
-            accountWindow = window
+        if let section {
+            mainModel.section = section
+            if section == .accounts { mainModel.directory.show(provider: provider, account: account) }
         }
-        accountWindow?.present(provider: provider, account: account)
+        if mainWindow == nil {
+            let window = MainWindow(model: mainModel)
+            window.delegate = self
+            mainWindow = window
+        }
+        mainWindow?.present()
     }
 
     func windowWillClose(_ notification: Notification) {
-        if let window = notification.object as? AccountWindow, window === accountWindow {
-            accountWindow = nil
-        }
+        guard let window = notification.object as? MainWindow, window === mainWindow else { return }
+        mainWindow = nil
+        mainModel.resetPanels()
+    }
+
+    private func accountRefreshed(_ account: AccountQuota, connection: AppSettings) {
+        guard controller.state.settings == connection, let current = controller.state.snapshot else { return }
+        let updated = current.replacing(account)
+        if let selectedID { snapshotCache[selectedID] = updated }
+        controller.state.snapshot = updated
+        publishState()
     }
 
     private func invalidateCurrentService() {
@@ -198,15 +214,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshTask = nil
         refreshGeneration += 1
         controller.state.isLoading = false
-        accountWindow?.close()
-    }
-
-    private func showServices() {
-        controller.state.screen = .services
-        controller.state.editingProfile = nil
-        controller.state.errorMessage = nil
-        syncControllerState()
-        controller.render()
     }
 
     private func selectProfile(_ id: UUID) {
@@ -216,24 +223,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         invalidateCurrentService()
         selectedID = id
         store.setSelectedID(id)
-        syncControllerState()
+        syncState()
         // Show the newly selected service's cached snapshot instantly, then refresh.
         controller.state.snapshot = snapshotCache[id]
         controller.state.errorMessage = nil
-        controller.state.screen = .dashboard
-        controller.render()
-        updateStatusTitle()
+        publishState()
         restartTimer()
         refresh()
     }
 
-    private func saveProfile(_ draft: ServiceDraft) {
+    /// Saves the service editor's draft. Returns the message to show when it cannot be saved.
+    private func saveProfile(_ draft: ServiceDraft) -> String? {
         let trimmedURL = draft.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedKey = draft.managementKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else {
-            controller.state.errorMessage = "请输入服务器地址"
-            controller.render()
-            return
+            return "请输入服务器地址"
         }
         let interval = max(60, min(draft.refreshIntervalSeconds, 86_400))
         let savedID: UUID
@@ -243,9 +247,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if !trimmedKey.isEmpty {
                     try store.saveManagementKey(trimmedKey, for: id)
                 } else if store.managementKey(for: id).isEmpty {
-                    controller.state.errorMessage = "请输入管理密钥"
-                    controller.render()
-                    return
+                    return "请输入管理密钥"
                 }
                 var profile = profiles[index]
                 profile.name = resolvedName(draft.name, baseURL: trimmedURL)
@@ -256,9 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 savedID = id
             } else {
                 guard !trimmedKey.isEmpty else {
-                    controller.state.errorMessage = "请输入管理密钥"
-                    controller.render()
-                    return
+                    return "请输入管理密钥"
                 }
                 let profile = ServiceProfile(
                     name: resolvedName(draft.name, baseURL: trimmedURL),
@@ -275,27 +275,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         } catch {
-            controller.state.errorMessage = error.localizedDescription
-            controller.render()
-            return
+            return error.localizedDescription
         }
 
-        syncControllerState()
-        controller.state.errorMessage = nil
-        controller.state.editingProfile = nil
         snapshotCache[savedID] = nil
-        restartTimer()
-        updateStatusTitle()
-        if savedID == selectedID {
+        let isCurrent = savedID == selectedID
+        if isCurrent {
             invalidateCurrentService()
             controller.state.snapshot = nil
-            controller.state.screen = .dashboard
-            controller.render()
-            refresh()
-        } else {
-            controller.state.screen = .services
-            controller.render()
+            controller.state.errorMessage = nil
         }
+        syncState()
+        publishState()
+        restartTimer()
+        if isCurrent {
+            refresh()
+        }
+        return nil
     }
 
     private func deleteProfile(_ id: UUID) {
@@ -311,17 +307,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             invalidateCurrentService()
             selectedID = profiles.first?.id
             store.setSelectedID(selectedID)
+            controller.state.snapshot = selectedID.flatMap { snapshotCache[$0] }
+            controller.state.errorMessage = nil
         }
 
-        syncControllerState()
-        controller.state.editingProfile = nil
-        controller.state.errorMessage = nil
-        if wasSelected {
-            controller.state.snapshot = selectedID.flatMap { snapshotCache[$0] }
-        }
-        controller.state.screen = .services
-        controller.render()
-        updateStatusTitle()
+        syncState()
+        publishState()
         restartTimer()
         if wasSelected && isConfigured {
             refresh()
@@ -350,9 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func refresh() {
         guard isConfigured else {
-            controller.state.screen = .services
-            controller.render()
-            updateStatusTitle()
+            publishState()
             return
         }
 
@@ -364,8 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         controller.state.isLoading = true
         controller.state.errorMessage = nil
-        controller.render()
-        updateStatusTitle()
+        publishState()
 
         let client = CLIProxyAPIClient(settings: snapshotSettings)
         let startedAt = Date()
@@ -377,26 +365,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     let snapshot = fetched.mergingDetailRefreshes(from: self.controller.state.snapshot, since: startedAt)
                     if let targetID { self.snapshotCache[targetID] = snapshot }
                     self.controller.state.snapshot = snapshot
-                    self.accountWindow?.update(snapshot)
                     self.controller.state.errorMessage = nil
                     self.controller.state.isLoading = false
                     self.refreshTask = nil
-                    self.controller.render()
-                    self.updateStatusTitle()
+                    self.publishState()
                 }
             } catch {
                 await MainActor.run {
                     guard generation == self.refreshGeneration else { return }
-                    if error is CancellationError {
-                        self.controller.state.isLoading = false
-                        self.refreshTask = nil
-                        return
+                    if !(error is CancellationError) {
+                        self.controller.state.errorMessage = error.localizedDescription
                     }
-                    self.controller.state.errorMessage = error.localizedDescription
                     self.controller.state.isLoading = false
                     self.refreshTask = nil
-                    self.controller.render()
-                    self.updateStatusTitle()
+                    self.publishState()
                 }
             }
         }
@@ -465,8 +447,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 enum PanelScreen {
     case dashboard
-    case services
-    case serviceEditor
     case detail
     case addAccount
     case apiKeys
@@ -474,7 +454,7 @@ enum PanelScreen {
     case routing
 }
 
-/// Tracks an in-flight OAuth login started from the menu bar.
+/// Tracks an in-flight OAuth login started from the main window.
 struct OAuthFlow {
     enum Phase {
         case requesting      // fetching the auth URL
@@ -493,20 +473,10 @@ struct OAuthFlow {
     var errorMessage: String?
 }
 
-/// Form values collected by the service editor and handed back to the app delegate to persist.
-struct ServiceDraft {
-    var id: UUID?
-    var name: String
-    var baseURL: String
-    var managementKey: String
-    var refreshIntervalSeconds: TimeInterval
-}
-
 struct PanelState {
     var settings = AppSettings()
     var profiles: [ServiceProfile] = []
     var selectedID: UUID?
-    var editingProfile: ServiceProfile?
     var snapshot: PoolSnapshot?
     var screen: PanelScreen = .dashboard
     var isLoading = false
@@ -547,15 +517,11 @@ final class PanelViewController: NSViewController {
     private var detailTask: Task<Void, Never>?
     private weak var detailScroll: NSScrollView?
     private var overviewHost: NSHostingView<QuotaOverview>?
-    var onOpenServices: (() -> Void)?
-    var onCloseServices: (() -> Void)?
+    /// Opens the main window on a section, or where it was left when the section is nil.
+    var onOpenMain: ((MainSection?) -> Void)?
     var onSelectProfile: ((UUID) -> Void)?
-    var onSaveProfile: ((ServiceDraft) -> Void)?
-    var onDeleteProfile: ((UUID) -> Void)?
+    var onCheckForUpdates: (() -> Void)?
     var onQuit: (() -> Void)?
-    var updates: AppUpdateController?
-    /// Asks the app delegate to keep the popover open across the browser hand-off during OAuth.
-    var onHoldOpen: ((Bool) -> Void)?
 
     private let popoverWidth: CGFloat = 420
     private let popoverHeight: CGFloat = 620
@@ -574,7 +540,8 @@ final class PanelViewController: NSViewController {
     override func loadView() {
         let frame = NSRect(x: 0, y: 0, width: popoverWidth, height: popoverHeight)
         let container = NSView(frame: frame)
-        if state.screen == .detail {
+        // Only the menu bar popover is translucent; the main window's screens use its background.
+        if state.screen != .dashboard {
             view = container
             return
         }
@@ -628,10 +595,6 @@ final class PanelViewController: NSViewController {
         switch state.screen {
         case .dashboard:
             renderDashboard(in: root)
-        case .services:
-            renderServices(in: root)
-        case .serviceEditor:
-            renderServiceEditor(in: root)
         case .detail:
             renderDetail(in: root)
             if let previousOffset, let detailScroll {
@@ -752,9 +715,6 @@ final class PanelViewController: NSViewController {
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
-        header.addArrangedSubview(circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            self?.showDashboard()
-        })
         header.addArrangedSubview(label("上游模型路由", font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor))
         header.addArrangedSubview(NSView())
         let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "刷新路由") { [weak self] in
@@ -1053,373 +1013,6 @@ final class PanelViewController: NSViewController {
         return row
     }
 
-    // MARK: - Services list
-
-    private func renderServices(in root: NSStackView) {
-        let titleRow = NSStackView()
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .top
-        titleRow.spacing = 8
-
-        let titleStack = NSStackView()
-        titleStack.orientation = .vertical
-        titleStack.alignment = .leading
-        titleStack.spacing = 2
-        titleStack.addArrangedSubview(label("服务", font: .systemFont(ofSize: 18, weight: .semibold), color: .labelColor))
-        titleStack.addArrangedSubview(label("管理你的号池，互不交集。", font: .systemFont(ofSize: 12), color: .secondaryLabelColor))
-        titleRow.addArrangedSubview(titleStack)
-        titleRow.addArrangedSubview(NSView())
-
-        if state.settings.isConfigured {
-            titleRow.addArrangedSubview(circularIconButton(symbol: "xmark", tooltip: "Close") { [weak self] in
-                self?.onCloseServices?()
-            })
-        }
-        addFullWidth(titleRow, to: root)
-
-        let updateButton = CallbackButton(title: "软件更新…") { [weak self] in
-            guard let self else { return }
-            self.showUpdateMenu(from: self.view)
-        }
-        updateButton.bezelStyle = .rounded
-        addFullWidth(updateButton, to: root)
-
-        if let error = state.errorMessage {
-            addFullWidth(messageView(text: error), to: root)
-        }
-
-        if state.profiles.isEmpty {
-            addFullWidth(placeholderCard(
-                symbol: "tray",
-                title: "还没有服务",
-                detail: "点击下方添加你的第一个服务。"
-            ), to: root)
-        } else {
-            let scroll = NSScrollView()
-            scroll.hasVerticalScroller = true
-            scroll.borderType = .noBorder
-            scroll.drawsBackground = false
-            scroll.scrollerStyle = .overlay
-            scroll.automaticallyAdjustsContentInsets = false
-            scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-
-            let stack = TopAlignedStackView()
-            stack.orientation = .vertical
-            stack.alignment = .leading
-            stack.spacing = 6
-            stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 4, right: 0)
-            stack.translatesAutoresizingMaskIntoConstraints = false
-            scroll.documentView = stack
-            NSLayoutConstraint.activate([
-                stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
-            ])
-
-            for profile in state.profiles {
-                let row = serviceManageRow(profile)
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
-
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 220).isActive = true
-            addFullWidth(scroll, to: root)
-        }
-
-        let addButton = primaryButton(title: "添加服务") { [weak self] in
-            self?.beginAddProfile()
-        }
-        let addRow = NSView()
-        addRow.translatesAutoresizingMaskIntoConstraints = false
-        addButton.translatesAutoresizingMaskIntoConstraints = false
-        addRow.addSubview(addButton)
-        NSLayoutConstraint.activate([
-            addButton.leadingAnchor.constraint(equalTo: addRow.leadingAnchor),
-            addButton.topAnchor.constraint(equalTo: addRow.topAnchor),
-            addButton.bottomAnchor.constraint(equalTo: addRow.bottomAnchor)
-        ])
-        addFullWidth(addRow, to: root)
-
-        let spacer = NSView()
-        spacer.translatesAutoresizingMaskIntoConstraints = false
-        spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
-        root.addArrangedSubview(spacer)
-
-        let quitLink = linkButton(title: "Quit") { [weak self] in
-            self?.onQuit?()
-        }
-        addFullWidth(quitLink, to: root)
-    }
-
-    private func serviceManageRow(_ profile: ServiceProfile) -> NSView {
-        let card = clickableCardView()
-        card.onClick = { [weak self] in self?.beginEditProfile(profile) }
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 10
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10)
-        ])
-
-        let isSelected = profile.id == state.selectedID
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
-        let markName = isSelected ? "checkmark.circle.fill" : "circle"
-        let mark = NSImageView(image: NSImage(systemSymbolName: markName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(symbolConfig) ?? NSImage())
-        mark.contentTintColor = isSelected ? .controlAccentColor : .tertiaryLabelColor
-        mark.translatesAutoresizingMaskIntoConstraints = false
-        row.addArrangedSubview(mark)
-
-        let textStack = NSStackView()
-        textStack.orientation = .vertical
-        textStack.alignment = .leading
-        textStack.spacing = 1
-        let name = label(profile.name, font: .systemFont(ofSize: 13, weight: .medium), color: .labelColor)
-        name.lineBreakMode = .byTruncatingMiddle
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textStack.addArrangedSubview(name)
-        let host = label(profile.displayHost, font: .systemFont(ofSize: 11, weight: .regular), color: .secondaryLabelColor)
-        host.lineBreakMode = .byTruncatingMiddle
-        host.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        textStack.addArrangedSubview(host)
-        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        row.addArrangedSubview(textStack)
-        row.addArrangedSubview(NSView())
-
-        if isSelected {
-            row.addArrangedSubview(pillLabel("当前", color: .controlAccentColor))
-        }
-
-        let chevron = NSImageView(image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)) ?? NSImage())
-        chevron.contentTintColor = .tertiaryLabelColor
-        row.addArrangedSubview(chevron)
-        return card
-    }
-
-    // MARK: - Service editor
-
-    private func renderServiceEditor(in root: NSStackView) {
-        let editing = state.editingProfile
-
-        let headerRow = NSStackView()
-        headerRow.orientation = .horizontal
-        headerRow.alignment = .centerY
-        headerRow.spacing = 8
-        headerRow.addArrangedSubview(circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            self?.backToServices()
-        })
-        headerRow.addArrangedSubview(label(
-            editing == nil ? "添加服务" : "编辑服务",
-            font: .systemFont(ofSize: 16, weight: .semibold),
-            color: .labelColor
-        ))
-        headerRow.addArrangedSubview(NSView())
-        addFullWidth(headerRow, to: root)
-
-        let nameField = NSTextField(string: editing?.name ?? "")
-        nameField.placeholderString = "例如：美国号池"
-        let urlField = NSTextField(string: editing?.baseURL ?? "")
-        urlField.placeholderString = "https://your-vps.example.com"
-        let keyField = NSSecureTextField(frame: .zero)
-        keyField.stringValue = ""
-        keyField.placeholderString = editing == nil ? "Management password" : "留空保持当前密钥"
-        let minutes = max(1, Int(((editing?.refreshIntervalSeconds ?? 300) / 60).rounded()))
-        let intervalField = NSTextField(string: String(minutes))
-        intervalField.placeholderString = "5"
-
-        let formCard = cardView()
-        let formStack = NSStackView()
-        formStack.orientation = .vertical
-        formStack.alignment = .leading
-        formStack.spacing = 16
-        formStack.translatesAutoresizingMaskIntoConstraints = false
-        formCard.addSubview(formStack)
-        NSLayoutConstraint.activate([
-            formStack.leadingAnchor.constraint(equalTo: formCard.leadingAnchor, constant: 14),
-            formStack.trailingAnchor.constraint(equalTo: formCard.trailingAnchor, constant: -14),
-            formStack.topAnchor.constraint(equalTo: formCard.topAnchor, constant: 14),
-            formStack.bottomAnchor.constraint(equalTo: formCard.bottomAnchor, constant: -14)
-        ])
-
-        let rows = [
-            settingRow(symbol: "tag", title: "Name", field: nameField, stretch: true),
-            settingRow(symbol: "network", title: "Endpoint", field: urlField, stretch: true),
-            settingRow(symbol: "lock.fill", title: "Password", field: keyField, stretch: true),
-            settingRow(symbol: "arrow.triangle.2.circlepath", title: "Refresh interval", field: intervalField, stretch: false, fieldWidth: 64, suffix: "minutes")
-        ]
-        rows.forEach { row in
-            formStack.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: formStack.widthAnchor).isActive = true
-        }
-        addFullWidth(formCard, to: root)
-
-        if let error = state.errorMessage {
-            addFullWidth(messageView(text: error), to: root)
-        }
-
-        if let editing, editing.id != state.selectedID {
-            let selectButton = primaryButton(title: "设为当前服务") { [weak self] in
-                self?.onSelectProfile?(editing.id)
-            }
-            let selectRow = NSView()
-            selectRow.translatesAutoresizingMaskIntoConstraints = false
-            selectButton.translatesAutoresizingMaskIntoConstraints = false
-            selectRow.addSubview(selectButton)
-            NSLayoutConstraint.activate([
-                selectButton.leadingAnchor.constraint(equalTo: selectRow.leadingAnchor),
-                selectButton.topAnchor.constraint(equalTo: selectRow.topAnchor),
-                selectButton.bottomAnchor.constraint(equalTo: selectRow.bottomAnchor)
-            ])
-            addFullWidth(selectRow, to: root)
-        }
-
-        let spacer = NSView()
-        spacer.translatesAutoresizingMaskIntoConstraints = false
-        spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
-        root.addArrangedSubview(spacer)
-
-        let saveButton = primaryButton(title: "保存") { [weak nameField, weak urlField, weak keyField, weak intervalField, weak self] in
-            guard let self else { return }
-            let intervalMinutes = Double(intervalField?.stringValue ?? "") ?? 5
-            self.onSaveProfile?(ServiceDraft(
-                id: editing?.id,
-                name: nameField?.stringValue ?? "",
-                baseURL: urlField?.stringValue ?? "",
-                managementKey: keyField?.stringValue ?? "",
-                refreshIntervalSeconds: max(1, intervalMinutes) * 60
-            ))
-        }
-
-        let buttonRow = NSView()
-        buttonRow.translatesAutoresizingMaskIntoConstraints = false
-        saveButton.translatesAutoresizingMaskIntoConstraints = false
-        buttonRow.addSubview(saveButton)
-        NSLayoutConstraint.activate([
-            saveButton.trailingAnchor.constraint(equalTo: buttonRow.trailingAnchor),
-            saveButton.centerYAnchor.constraint(equalTo: buttonRow.centerYAnchor),
-            buttonRow.heightAnchor.constraint(equalTo: saveButton.heightAnchor)
-        ])
-
-        if let editing {
-            let deleteLink = linkButton(title: "删除服务") { [weak self] in
-                self?.onDeleteProfile?(editing.id)
-            }
-            deleteLink.contentTintColor = .systemRed
-            deleteLink.translatesAutoresizingMaskIntoConstraints = false
-            buttonRow.addSubview(deleteLink)
-            NSLayoutConstraint.activate([
-                deleteLink.leadingAnchor.constraint(equalTo: buttonRow.leadingAnchor),
-                deleteLink.centerYAnchor.constraint(equalTo: buttonRow.centerYAnchor)
-            ])
-        }
-
-        addFullWidth(buttonRow, to: root)
-    }
-
-    private func beginAddProfile() {
-        state.editingProfile = nil
-        state.errorMessage = nil
-        state.screen = .serviceEditor
-        render()
-    }
-
-    private func beginEditProfile(_ profile: ServiceProfile) {
-        state.editingProfile = profile
-        state.errorMessage = nil
-        state.screen = .serviceEditor
-        render()
-    }
-
-    private func backToServices() {
-        state.editingProfile = nil
-        state.errorMessage = nil
-        state.screen = .services
-        render()
-    }
-
-    private func settingRow(
-        symbol: String,
-        title: String,
-        field: NSTextField,
-        stretch: Bool,
-        fieldWidth: CGFloat? = nil,
-        suffix: String? = nil
-    ) -> NSView {
-        let container = NSView()
-        container.translatesAutoresizingMaskIntoConstraints = false
-
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 6
-        header.translatesAutoresizingMaskIntoConstraints = false
-
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(symbolConfig) ?? NSImage())
-        icon.contentTintColor = .secondaryLabelColor
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        header.addArrangedSubview(icon)
-
-        let titleLabel = label(title, font: .systemFont(ofSize: 11, weight: .semibold), color: .secondaryLabelColor)
-        header.addArrangedSubview(titleLabel)
-
-        container.addSubview(header)
-
-        field.font = .systemFont(ofSize: 13)
-        field.bezelStyle = .roundedBezel
-        field.focusRingType = .default
-        field.translatesAutoresizingMaskIntoConstraints = false
-
-        if let suffix {
-            let inputRow = NSStackView()
-            inputRow.orientation = .horizontal
-            inputRow.alignment = .centerY
-            inputRow.spacing = 8
-            inputRow.translatesAutoresizingMaskIntoConstraints = false
-
-            if let fieldWidth {
-                field.widthAnchor.constraint(equalToConstant: fieldWidth).isActive = true
-            }
-            field.heightAnchor.constraint(equalToConstant: 26).isActive = true
-            inputRow.addArrangedSubview(field)
-            inputRow.addArrangedSubview(label(suffix, font: .systemFont(ofSize: 12), color: .secondaryLabelColor))
-            if stretch {
-                inputRow.addArrangedSubview(NSView())
-            }
-
-            container.addSubview(inputRow)
-            NSLayoutConstraint.activate([
-                header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                header.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor),
-                header.topAnchor.constraint(equalTo: container.topAnchor),
-                inputRow.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                inputRow.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                inputRow.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
-                inputRow.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-        } else {
-            field.heightAnchor.constraint(equalToConstant: 28).isActive = true
-            container.addSubview(field)
-            NSLayoutConstraint.activate([
-                header.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                header.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor),
-                header.topAnchor.constraint(equalTo: container.topAnchor),
-                field.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                field.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                field.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 6),
-                field.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-        }
-
-        return container
-    }
-
     private func headerView() -> NSView {
         let row = NSStackView()
         row.orientation = .horizontal
@@ -1438,11 +1031,11 @@ final class PanelViewController: NSViewController {
         let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "刷新额度") { [weak self] in
             self?.onRefresh?()
         }
-        refresh.isEnabled = !state.isLoading
+        refresh.isEnabled = !state.isLoading && state.settings.isConfigured
         row.addArrangedSubview(refresh)
 
         weak var manageRef: NSButton?
-        let manage = circularIconButton(symbol: "ellipsis.circle", tooltip: "管理") { [weak self] in
+        let manage = circularIconButton(symbol: "ellipsis.circle", tooltip: "更多") { [weak self] in
             guard let self, let anchor = manageRef else { return }
             self.showManageMenu(from: anchor)
         }
@@ -1454,24 +1047,12 @@ final class PanelViewController: NSViewController {
 
     private func showManageMenu(from view: NSView) {
         let menu = NSMenu()
-        menu.addItem(CallbackMenuItem(title: "添加账号（OAuth 登录）") { [weak self] in
-            self?.openAddAccount()
+        menu.addItem(CallbackMenuItem(title: "打开主面板") { [weak self] in
+            self?.onOpenMain?(nil)
         })
-        menu.addItem(CallbackMenuItem(title: "API 密钥…") { [weak self] in
-            self?.openAPIKeys()
+        menu.addItem(CallbackMenuItem(title: "检查更新…") { [weak self] in
+            self?.onCheckForUpdates?()
         })
-        menu.addItem(CallbackMenuItem(title: "模型列表…") { [weak self] in
-            self?.openModels()
-        })
-        menu.addItem(CallbackMenuItem(title: "上游模型路由…") { [weak self] in
-            self?.openRouting()
-        })
-        menu.addItem(.separator())
-        menu.addItem(CallbackMenuItem(title: "管理服务…") { [weak self] in
-            self?.onOpenServices?()
-        })
-        menu.addItem(.separator())
-        addUpdateItems(to: menu)
         menu.addItem(.separator())
         menu.addItem(CallbackMenuItem(title: "退出 CPA") { [weak self] in
             self?.onQuit?()
@@ -1480,27 +1061,32 @@ final class PanelViewController: NSViewController {
         menu.popUp(positioning: nil, at: location, in: view)
     }
 
-    private func showUpdateMenu(from view: NSView) {
-        let menu = NSMenu()
-        addUpdateItems(to: menu)
-        menu.popUp(positioning: nil, at: NSPoint(x: 16, y: view.bounds.height - 80), in: view)
+    /// Loads a screen that the main window shows.
+    func open(_ screen: PanelScreen) {
+        switch screen {
+        case .addAccount: openAddAccount()
+        case .apiKeys: openAPIKeys()
+        case .models: openModels()
+        case .routing: openRouting()
+        case .dashboard, .detail:
+            state.screen = screen
+            render()
+        }
     }
 
-    private func addUpdateItems(to menu: NSMenu) {
-        guard let updates else { return }
-        let status = NSMenuItem(title: updates.status, action: nil, keyEquivalent: "")
-        status.isEnabled = false
-        menu.addItem(status)
-        menu.addItem(CallbackMenuItem(title: updates.actionTitle) { updates.checkManually() })
-        let automatic = CallbackMenuItem(title: "自动检查并安装更新") { updates.toggleAutomaticUpdates() }
-        automatic.state = updates.automaticallyUpdates ? .on : .off
-        menu.addItem(automatic)
+    /// Stops the work of a screen the main window no longer shows, including a pending OAuth login.
+    func close() {
+        oauthGeneration += 1
+        cleanupOAuthResources()
+        state.oauth = nil
+        modelsGeneration += 1
+        routingGeneration += 1
+        cancelDetailLoad()
     }
 
     private func openAddAccount() {
         oauthGeneration += 1
         cleanupOAuthResources()
-        onHoldOpen?(false)
         state.oauth = nil
         state.errorMessage = nil
         state.screen = .addAccount
@@ -1573,7 +1159,7 @@ final class PanelViewController: NSViewController {
         }
         menu.addItem(.separator())
         menu.addItem(CallbackMenuItem(title: "管理服务…") { [weak self] in
-            self?.onOpenServices?()
+            self?.onOpenMain?(.services)
         })
         let location = NSPoint(x: 0, y: view.bounds.height + 4)
         menu.popUp(positioning: nil, at: location, in: view)
@@ -1705,14 +1291,6 @@ final class PanelViewController: NSViewController {
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
-        header.addArrangedSubview(circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            guard let self else { return }
-            if self.state.oauth != nil {
-                self.cancelOAuth()
-            } else {
-                self.showDashboard()
-            }
-        })
         header.addArrangedSubview(label("添加账号", font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor))
         header.addArrangedSubview(NSView())
         addFullWidth(header, to: root)
@@ -2002,8 +1580,6 @@ final class PanelViewController: NSViewController {
                 self.state.oauth?.usesDeviceFlow = usesDeviceFlow
                 self.state.oauth?.userCode = auth.userCode
                 self.state.oauth?.expiresIn = auth.expiresIn
-                // Keep the popover open while the user completes authorization in any browser.
-                self.onHoldOpen?(true)
                 self.state.oauth?.phase = usesDeviceFlow ? .authorizing : .waitingBrowser
                 self.render()
                 // Poll for completion: device flows (Grok/xAI and Kimi) finish on their own; redirect flows
@@ -2092,17 +1668,15 @@ final class PanelViewController: NSViewController {
         state.oauth?.sessionState = nil
         cleanupOAuthResources()
         state.oauth = nil
-        onHoldOpen?(false)
-        state.screen = .dashboard
         render()
         NSApp.activate(ignoringOtherApps: true)
+        view.window?.makeKeyAndOrderFront(nil)
         showToast("\(name) 登录成功")
         onRefresh?()
     }
 
     private func failOAuth(_ error: Error) {
         cleanupOAuthResources()
-        onHoldOpen?(false)
         state.oauth?.phase = .failed
         state.oauth?.errorMessage = friendlyMessage(error)
         render()
@@ -2111,7 +1685,6 @@ final class PanelViewController: NSViewController {
     private func cancelOAuth() {
         oauthGeneration += 1
         cleanupOAuthResources()
-        onHoldOpen?(false)
         state.oauth = nil
         render()
     }
@@ -2151,9 +1724,6 @@ final class PanelViewController: NSViewController {
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
-        header.addArrangedSubview(circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            self?.showDashboard()
-        })
         header.addArrangedSubview(label("API 密钥", font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor))
         header.addArrangedSubview(NSView())
         let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "Refresh") { [weak self] in
@@ -2466,9 +2036,6 @@ final class PanelViewController: NSViewController {
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 8
-        header.addArrangedSubview(circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            self?.showDashboard()
-        })
         header.addArrangedSubview(label("模型列表", font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor))
         header.addArrangedSubview(NSView())
         let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "Refresh") { [weak self] in
@@ -2720,11 +2287,6 @@ final class PanelViewController: NSViewController {
     }
 
     // MARK: - Account detail
-
-    private func showDashboard() {
-        state.screen = .dashboard
-        render()
-    }
 
     func showAccount(_ account: AccountQuota) {
         guard state.detailAccount != account else { return }
@@ -3438,6 +3000,14 @@ final class PanelViewController: NSViewController {
     }
 
     private func emptyDashboardView() -> NSView {
+        if !state.settings.isConfigured {
+            return placeholderCard(
+                symbol: "server.rack",
+                title: "尚未配置服务",
+                detail: "添加 CLIProxyAPI 服务后即可在这里查看额度。",
+                action: ("添加服务…", { [weak self] in self?.onOpenMain?(.services) })
+            )
+        }
         if state.isLoading {
             return placeholderCard(
                 symbol: "arrow.triangle.2.circlepath",
@@ -3448,11 +3018,17 @@ final class PanelViewController: NSViewController {
         return placeholderCard(
             symbol: "tray",
             title: "暂无账号",
-            detail: "点击右上角的管理菜单添加账号或切换服务。"
+            detail: "在主面板中添加账号，或点击左上角切换服务。",
+            action: ("添加账号…", { [weak self] in self?.onOpenMain?(.addAccount) })
         )
     }
 
-    private func placeholderCard(symbol: String, title: String, detail: String) -> NSView {
+    private func placeholderCard(
+        symbol: String,
+        title: String,
+        detail: String,
+        action: (title: String, run: () -> Void)? = nil
+    ) -> NSView {
         let card = cardView()
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -3476,6 +3052,11 @@ final class PanelViewController: NSViewController {
         detailLabel.alignment = .center
         detailLabel.maximumNumberOfLines = 2
         stack.addArrangedSubview(detailLabel)
+
+        if let action {
+            stack.setCustomSpacing(14, after: detailLabel)
+            stack.addArrangedSubview(CallbackButton(title: action.title, callback: action.run))
+        }
 
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 24),

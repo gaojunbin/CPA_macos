@@ -38,7 +38,7 @@ Scripts/build_jxa_app.sh
 open "dist/CPA.app"
 ```
 
-The app runs as a menu bar accessory. On macOS 26 it uses native Liquid Glass cards (`NSGlassEffectView`); macOS 13–15 use a vibrancy fallback. Alongside monitoring, it can re-authorize accounts via OAuth, inspect upstream routing, and manage API keys for the connected service (see the [feature reference](REFERENCE.md)).
+The app runs as a menu bar accessory: the popover shows quota and the main window handles management. On macOS 26 it uses native Liquid Glass cards (`NSGlassEffectView`); macOS 13–15 use a vibrancy fallback. Alongside monitoring, the main window can re-authorize accounts via OAuth, inspect upstream routing, and manage API keys for the connected service (see the [feature reference](REFERENCE.md)).
 
 ## Package for GitHub Releases
 
