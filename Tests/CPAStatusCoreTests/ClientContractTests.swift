@@ -75,7 +75,7 @@ final class ClientContractTests: XCTestCase {
         for call in calls {
             let headers = try XCTUnwrap(call["header"] as? [String: String])
             XCTAssertEqual(headers["x-xai-token-auth"], "xai-grok-cli")
-            XCTAssertEqual(headers["x-grok-client-version"], "1.0.46")
+            XCTAssertEqual(headers["x-grok-client-version"], "1.0.70")
             XCTAssertEqual(headers["x-userid"], "xai-user-123")
         }
     }
@@ -102,7 +102,17 @@ final class ClientContractTests: XCTestCase {
                 if target.contains("loadCodeAssist") {
                     return StubURLProtocol.apiCallResponse(request, body: #"{"paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#)
                 }
-                return StubURLProtocol.apiCallResponse(request, body: #"{"groups":[{"displayName":"Claude and GPT Models","buckets":[{"bucketId":"weekly","displayName":"Weekly Limit","remainingFraction":0.8,"resetTime":"2026-08-01T00:00:00Z"}]}]}"#)
+                if target.contains(".sandbox.") {
+                    return StubURLProtocol.apiCallResponse(request, body: """
+                    {"groups":[
+                      {"displayName":"Claude and GPT Models","buckets":[
+                        {"bucketId":"weekly","window":"weekly","remainingFraction":0.3},
+                        {"bucketId":"claude-5h","window":"5h","remainingFraction":0.8}]},
+                      {"displayName":"Gemini","buckets":[{"bucketId":"gemini-5h","remainingFraction":0.75}]}
+                    ]}
+                    """)
+                }
+                return StubURLProtocol.apiCallResponse(request, body: #"{"groups":[{"displayName":"Claude and GPT Models","buckets":[{"bucketId":"weekly","window":"weekly","remainingFraction":0}]}]}"#)
             }
             return StubURLProtocol.jsonResponse(request, status: 404, object: ["error": "not found"])
         }
@@ -110,10 +120,11 @@ final class ClientContractTests: XCTestCase {
         let snapshot = try await makeClient().fetchPoolSnapshot()
         let account = try XCTUnwrap(snapshot.providers.first { $0.provider.key == "antigravity" }?.accounts.first)
         XCTAssertEqual(account.effectivePlanType, "pro")
-        XCTAssertEqual(account.usage?.additionalWindows.first?.remainingPercent, 80)
+        XCTAssertEqual(account.usage?.additionalWindows.compactMap(\.remainingPercent), [80, 0, 75])
+        XCTAssertEqual(account.usage?.additionalWindows.first?.isUsable, false)
 
         let calls = recorder.values()
-        XCTAssertEqual(calls.count, 2)
+        XCTAssertEqual(calls.count, 3)
         let targets = calls.compactMap { $0["url"] as? String }
         XCTAssertTrue(targets.contains { $0.contains("retrieveUserQuotaSummary") })
         XCTAssertTrue(targets.contains { $0.contains("loadCodeAssist") })
@@ -330,34 +341,23 @@ final class ClientContractTests: XCTestCase {
                     "models": [["id": "gpt-5"]]
                 ])
 
-            case "/v0/management/oauth-model-alias":
+            case "/v8/management/config/oauth/model-alias":
                 return StubURLProtocol.jsonResponse(request, status: 200, object: [
-                    "oauth-model-alias": [
-                        "codex": [
-                            ["name": "global-upstream", "alias": "shared-client"],
-                            ["name": "global-other", "alias": "other-client"]
-                        ]
+                    "codex": [
+                        ["name": "global-upstream", "alias": "shared-client"],
+                        ["name": "global-other", "alias": "other-client"]
                     ]
                 ])
 
-            case "/v0/management/oauth-excluded-models":
+            case "/v8/management/config/oauth/excluded-models":
                 return StubURLProtocol.jsonResponse(request, status: 200, object: [
-                    "oauth-excluded-models": ["codex": ["global-blocked", "common-model"]]
+                    "codex": ["global-blocked", "common-model"]
                 ])
 
-            case "/v0/management/force-model-prefix":
-                return StubURLProtocol.jsonResponse(request, status: 200, object: ["force-model-prefix": true])
-
-            case "/v0/management/routing/strategy":
-                return StubURLProtocol.jsonResponse(request, status: 200, object: ["strategy": "round-robin"])
-
-            case "/v0/management/openai-compatibility",
-                 "/v0/management/claude-api-key",
-                 "/v0/management/codex-api-key",
-                 "/v0/management/gemini-api-key",
-                 "/v0/management/interactions-api-key",
-                 "/v0/management/vertex-api-key":
-                return StubURLProtocol.jsonResponse(request, status: 404, object: ["error": "not configured"])
+            case "/v8/management/config/routing":
+                return StubURLProtocol.jsonResponse(request, status: 200, object: [
+                    "strategy": "round-robin", "force-model-prefix": true
+                ])
 
             default:
                 return StubURLProtocol.jsonResponse(request, status: 404, object: ["error": "not found"])
@@ -410,31 +410,52 @@ final class ClientContractTests: XCTestCase {
     func testModelLookupsUseDistinctAccountIDsForSharedFilenames() async throws {
         StubURLProtocol.handler = { request in
             let components = try XCTUnwrap(URLComponents(url: request.url!, resolvingAgainstBaseURL: false))
+            XCTAssertFalse(components.percentEncodedQuery?.contains("+") == true)
             let id = try XCTUnwrap(components.queryItems?.first { $0.name == "name" }?.value)
             XCTAssertNotEqual(id, "shared.json")
             return StubURLProtocol.jsonResponse(request, status: 200, object: ["models": [["id": "model-\(id)"]]])
         }
         let client = makeClient()
-        for id in ["virtual-a", "virtual-b"] {
+        for id in ["virtual-a", "virtual-b", "work+account@example.com"] {
             let models = try await client.fetchModels(for: AuthFile(id: id, name: "shared.json", provider: "codex"))
             XCTAssertEqual(models.map(\.id), ["model-\(id)"])
         }
     }
 
-    func testDevinRefreshUsesOnlyAccountIdentity() async throws {
+    func testSameNameAccountsKeepStablePositionsAcrossBatchesAndSkipDisabledCredentials() async throws {
         StubURLProtocol.handler = { request in
-            XCTAssertEqual(request.url?.path, "/v8/management/credentials/refresh")
+            switch request.url?.path {
+            case "/v8/management/credentials":
+                let files = (0..<10).reversed().map { index in
+                    ["id": "id-\(index)", "label": "Work", "provider": "devin",
+                     "auth-index": "index-\(index)", "status": index == 0 ? "disabled" : "active"]
+                }
+                return StubURLProtocol.jsonResponse(request, status: 200, object: ["files": files])
+            case "/v8/management/requests/api-call":
+                let body = try XCTUnwrap(StubURLProtocol.jsonBody(request))
+                XCTAssertNotEqual(body["auth_index"] as? String, "index-0")
+                return StubURLProtocol.apiCallResponse(request, body: #"{"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":42}}}"#)
+            default:
+                return StubURLProtocol.jsonResponse(request, status: 404, object: [:])
+            }
+        }
+        let snapshot = try await makeClient().fetchPoolSnapshot()
+        XCTAssertEqual(snapshot.accounts.map(\.id), (0..<10).map { "id-\($0)" })
+        XCTAssertNil(snapshot.accounts.first?.overviewWindow)
+        XCTAssertEqual(snapshot.accounts.compactMap(\.overviewWindow).count, 9)
+    }
+
+    func testDevinConnectRequestUsesServerTokenSubstitution() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.url?.path, "/v8/management/requests/api-call")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer management-secret")
             let body = try XCTUnwrap(StubURLProtocol.jsonBody(request))
-            XCTAssertEqual(body["name"] as? String, "devin account.json")
             XCTAssertEqual(body["auth_index"] as? String, "devin-index")
-            XCTAssertNil(body["all"])
+            XCTAssertTrue((body["data"] as? String)?.contains("$TOKEN$") == true)
             return StubURLProtocol.jsonResponse(request, status: 200, object: [
-                "ok": true, "auth": ["metadata": ["session_token": "synthetic-secret"],
-                "quota": ["observed_at": "2026-09-21T12:00:00Z", "signals": [
-                    "daily_quota_remaining_percent": "91%", "weekly_quota_remaining_percent": "23%", "plan": "Pro"
-                ]]]
+                "status_code": 200,
+                "body": #"{"userStatus":{"planStatus":{"dailyQuotaRemainingPercent":91,"weeklyQuotaRemainingPercent":"23","planInfo":{"planName":"Pro"}}}}"#
             ])
         }
         let account = await makeClient().refreshUsage(for: AuthFile(
@@ -503,15 +524,22 @@ final class ClientContractTests: XCTestCase {
                     "url": "https://example.com/device", "state": "session", "flow": "device", "user_code": "EXAMPLE"
                 ])
             }
+            if path == "/v8/management/credentials/download" {
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Cache-Control"), "no-store")
+                return StubURLProtocol.jsonResponse(request, status: 200, object: [:])
+            }
             XCTAssertEqual(path, "/v8/management/requests/api-call")
             let body = try XCTUnwrap(StubURLProtocol.jsonBody(request))
-            XCTAssertEqual(body["url"] as? String, "https://api.kimi.ai/coding/v1/usages")
             let header = try XCTUnwrap(body["header"] as? [String: String])
             XCTAssertEqual(header["Authorization"], "Bearer $TOKEN$")
+            if body["url"] as? String == "https://api.kimi.ai/coding/v1/me" {
+                return StubURLProtocol.apiCallResponse(request, body: #"{"user_id":"example","user_level_name":"Moderato"}"#)
+            }
+            XCTAssertEqual(body["url"] as? String, "https://api.kimi.ai/coding/v1/usages")
             return StubURLProtocol.apiCallResponse(request, body: #"{"usage":{"limit":100,"used":20,"remaining":80}}"#)
         }
         let client = makeClient()
-        for provider in [OAuthProvider.meta, .kimiAI] {
+        for provider in [OAuthProvider.meta, .kimiAI, .copilot] {
             let auth = try await client.requestOAuthURL(for: provider)
             XCTAssertTrue(auth.isDeviceFlow)
             XCTAssertEqual(auth.userCode, "EXAMPLE")
@@ -519,8 +547,216 @@ final class ClientContractTests: XCTestCase {
         for provider in ["kimi-ai", "kimi.ai", "kimi_ai"] {
             let quota = await client.refreshUsage(for: AuthFile(id: provider, authIndex: "index", name: "\(provider).json", provider: provider))
             XCTAssertNil(quota.errorMessage)
+            XCTAssertEqual(quota.effectivePlanType, "Moderato")
             XCTAssertEqual(quota.usage?.additionalWindows.first?.remainingPercent, 80)
         }
+    }
+
+    func testKimiUsesTrustedHostAndKeepsQuotaWhenProfileIsUnavailable() async {
+        StubURLProtocol.handler = { request in
+            if request.url?.path == "/v8/management/credentials/download" {
+                return StubURLProtocol.jsonResponse(request, status: 200, object: [
+                    "type": "kimi", "domain": "ai", "base_url": "https://custom.invalid"
+                ])
+            }
+            let body = try XCTUnwrap(StubURLProtocol.jsonBody(request))
+            if body["url"] as? String == "https://api.kimi.ai/coding/v1/me" {
+                return StubURLProtocol.apiCallResponse(request, body: #"{"user_level_name":"Ignored"}"#)
+            }
+            XCTAssertEqual(body["url"] as? String, "https://api.kimi.ai/coding/v1/usages")
+            return StubURLProtocol.apiCallResponse(request, body: #"{"usage":{"limit":100,"used":20,"reset_in":1800}}"#)
+        }
+        let auth = AuthFile(id: "kimi", authIndex: "index", name: "kimi.json", provider: "kimi")
+        let quota = await makeClient().refreshUsage(for: auth)
+        XCTAssertNil(quota.effectivePlanType)
+        XCTAssertEqual(quota.usage?.additionalWindows.first?.remainingPercent, 80)
+        XCTAssertNotNil(quota.usage?.additionalWindows.first?.resetAt)
+    }
+
+    func testCopilotPremiumQuotaUsesOnlyFileBackedGitHubOAuth() async throws {
+        XCTAssertTrue(OAuthProvider.copilot.usesDeviceFlow)
+        let account = AuthFile(id: "copilot", authIndex: "gh-index", name: "gh.json", provider: "copilot")
+        StubURLProtocol.handler = { request in
+            if request.url?.path == "/v8/management/credentials/download" {
+                XCTAssertEqual(request.url?.query, "name=gh.json")
+                return StubURLProtocol.jsonResponse(request, status: 200, object: [
+                    "type": "copilot", "access_token": "inference", "refresh_token": "synthetic-gh"
+                ])
+            }
+            XCTAssertEqual(request.url?.path, "/v8/management/requests/api-call")
+            let payload = try XCTUnwrap(StubURLProtocol.jsonBody(request))
+            XCTAssertEqual(payload["url"] as? String, "https://api.github.com/copilot_internal/user")
+            XCTAssertEqual(payload["auth_index"] as? String, "gh-index")
+            let header = try XCTUnwrap(payload["header"] as? [String: String])
+            XCTAssertTrue(header["Authorization"] == "Bearer synthetic-gh")
+            return StubURLProtocol.apiCallResponse(request, body: """
+            {"copilot_plan":"pro","quota_snapshots":{"premium_interactions":{
+                "percent_remaining":62.5,"quota_remaining":125,"entitlement":200
+            }}}
+            """)
+        }
+        let client = makeClient()
+        let quota = await client.refreshUsage(for: account)
+        XCTAssertEqual(quota.usage?.primary?.remainingPercent, 62.5)
+        XCTAssertEqual(quota.usage?.primary?.amountText, "125 / 200")
+        XCTAssertFalse(String(describing: quota).contains("synthetic-gh"))
+        StubURLProtocol.handler = { request in
+            XCTFail("Virtual and plugin credentials must not trigger a download")
+            return StubURLProtocol.jsonResponse(request, status: 400, object: [:])
+        }
+        let unsupported = [
+            #"{"provider":"copilot","runtime_only":true,"name":"gh.json","auth_index":"gh-index"}"#,
+            #"{"provider":"copilot","quota_plugin_id":"custom","name":"gh.json","auth_index":"gh-index"}"#,
+            #"{"provider":"meta","runtime_only":true,"name":"meta.json","auth_index":"meta-index"}"#,
+            #"{"provider":"kimi-ai","runtimeOnly":true,"name":"kimi.json","auth_index":"kimi-index"}"#
+        ]
+        for credential in unsupported {
+            let data = Data(credential.utf8)
+            let auth = try JSONDecoder().decode(AuthFile.self, from: data)
+            let unavailable = await client.refreshUsage(for: auth)
+            XCTAssertNil(unavailable.usage)
+            XCTAssertNil(unavailable.errorMessage)
+            XCTAssertTrue(unavailable.isHealthy)
+        }
+        XCTAssertNil(UsageParser.copilot(["quota_snapshots": ["premium_interactions": ["unlimited": true, "percent_remaining": 0]]]))
+    }
+
+    func testGoogleUltraVersionAndZeroQuotaOmission() async throws {
+        XCTAssertEqual(OAuthProvider.googleUltra.callbackPort, 8787)
+        XCTAssertFalse(OAuthProvider.googleUltra.usesDeviceFlow)
+        StubURLProtocol.handler = { request in
+            if request.url?.path == "/v8/management/config/oauth/providers/google-ultra/client-version" {
+                return StubURLProtocol.dataResponse(request, status: 200, data: Data(#""example-version""#.utf8))
+            }
+            XCTAssertEqual(request.url?.path, "/v8/management/requests/api-call")
+            let payload = try XCTUnwrap(StubURLProtocol.jsonBody(request))
+            XCTAssertEqual(payload["url"] as? String, "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota")
+            let header = try XCTUnwrap(payload["header"] as? [String: String])
+            XCTAssertEqual(header["Authorization"], "Bearer $TOKEN$")
+            XCTAssertEqual(header["x-goog-api-client"], "example-version")
+            XCTAssertEqual(header["User-Agent"], "example-version")
+            return StubURLProtocol.apiCallResponse(request, body: #"{"reset_time":"2099-01-01T00:00:00Z"}"#)
+        }
+        let account = await makeClient().refreshUsage(for: AuthFile(
+            id: "ultra", authIndex: "g-index", name: "g.json", provider: "google-ultra"
+        ))
+        XCTAssertEqual(account.usage?.primary?.remainingPercent, 0)
+        XCTAssertNotNil(account.usage?.primary?.resetAt)
+        XCTAssertNil(UsageParser.googleUltra([:]))
+        XCTAssertNil(UsageParser.googleUltra(["resetTime": "1234"]))
+        XCTAssertNil(UsageParser.googleUltra(["remainingPercentage": true]))
+        XCTAssertNil(UsageParser.googleUltra(["remainingPercentage": 101]))
+        XCTAssertEqual(UsageParser.googleUltra(["remainingPercentage": 42])?.primary?.remainingPercent, 42)
+    }
+
+    func testCredentialMetadataAndRecoveryFlags() throws {
+        let data = Data("""
+        [{"provider":"kimi","oauth_provider":"kimi-ai","requires_sign_in":true},
+         {"provider":"claude","rate_limit_tier":"default_claude_max_20x","quota_blocked":true},
+         {"provider":"codex","next_action":"sign_in"},
+         {"provider":"codex","recovery_stage":"quota_blocked"}]
+        """.utf8)
+        let accounts = try JSONDecoder().decode([AuthFile].self, from: data)
+        XCTAssertEqual(accounts[0].providerKey, "kimi-ai")
+        XCTAssertEqual(accounts[1].planType, "Max 20x")
+        XCTAssertTrue(accounts.allSatisfy(\.unavailable))
+        XCTAssertEqual(accounts[0].statusMessage, accounts[2].statusMessage)
+        XCTAssertEqual(accounts[1].statusMessage, accounts[3].statusMessage)
+        XCTAssertNotEqual(accounts[0].statusMessage, accounts[1].statusMessage)
+    }
+
+    func testConfigGroupsPreserveInheritanceAndEmptyExclusions() async throws {
+        StubURLProtocol.handler = { request in
+            guard request.url?.path == "/v8/management/config/api-keys/codex" else {
+                return StubURLProtocol.jsonResponse(request, status: 404, object: [:])
+            }
+            let groups = """
+            [{"base-url":"https://example.invalid","prefix":"team","excluded-models":["test-*"],
+              "models":[{"name":"upstream","alias":"test-chat","display-name":"Friendly"}],
+              "keys":[{"auth_index":"first","prefix":null},{"auth-index":"second","excluded-models":[]}]}]
+            """
+            return StubURLProtocol.dataResponse(request, status: 200, data: Data(groups.utf8))
+        }
+        let config = await makeClient().fetchConfigChannelAccounts()
+        XCTAssertTrue(config.failedSections.isEmpty)
+        let first = try XCTUnwrap(config.accounts.first { $0.auth.authIndex == "first" })
+        let second = try XCTUnwrap(config.accounts.first { $0.auth.authIndex == "second" })
+        XCTAssertEqual(first.auth.prefix, "team")
+        XCTAssertTrue(first.models.isEmpty)
+        XCTAssertEqual(second.baseURL, "https://example.invalid")
+        XCTAssertEqual(second.models.first { $0.id == "team/test-chat" }?.displayName, "Friendly")
+    }
+
+    func testAccountDetailAndPoolUseTheSamePublishedConfigModelIDs() async throws {
+        StubURLProtocol.handler = { request in
+            switch request.url?.path {
+            case "/v8/management/credentials":
+                return StubURLProtocol.jsonResponse(request, status: 200, object: [
+                    "files": [["id": "disabled", "name": "disabled.json", "provider": "codex", "status": "disabled"]]
+                ])
+            case "/v8/management/config/routing":
+                return StubURLProtocol.jsonResponse(request, status: 200, object: ["force-model-prefix": true])
+            case "/v8/management/config/api-keys/openai-compatibility":
+                let groups = """
+                [{"name":"gateway","prefix":"team","keys":[{"authIndex":"config-id","api-key":"tiny"}],
+                  "models":[{"name":"a","alias":"chat","display-name":"Chat"},
+                            {"name":"b","alias":"team/full"},{"name":"c","alias":"team"}]}]
+                """
+                return StubURLProtocol.dataResponse(request, status: 200, data: Data(groups.utf8))
+            case "/v8/management/credentials/models", "/v8/management/credentials/download":
+                XCTFail("Disabled credentials should not be queried for model inventory or routing")
+                return StubURLProtocol.jsonResponse(request, status: 404, object: [:])
+            default:
+                return StubURLProtocol.jsonResponse(request, status: 404, object: [:])
+            }
+        }
+        let client = makeClient()
+        let snapshot = try await client.fetchPoolSnapshot()
+        let channel = try XCTUnwrap(snapshot.accounts.first { $0.auth.authIndex == "config-id" })
+        XCTAssertEqual(channel.auth.label, "••••")
+        let models = try XCTUnwrap(channel.configModels)
+        XCTAssertEqual(models.first { $0.id == "team/chat" }?.displayName, "Chat")
+        let expected: Set<String> = ["team/chat", "team/team/full", "team", "team/team"]
+        XCTAssertEqual(Set(models.map(\.id)), expected)
+        let pool = try await client.fetchModelPool()
+        XCTAssertEqual(Set(pool.providers.flatMap(\.models).map(\.id)), expected)
+        let routing = try await client.fetchModelRoutingSnapshot()
+        XCTAssertEqual(Set(routing.providers.flatMap(\.routes).map(\.publicModelID)), expected)
+    }
+
+    func testEarlyV8WithoutETagDeletesOnlyTheRequestedKey() async throws {
+        let recorder = StringRecorder()
+        StubURLProtocol.handler = { request in
+            recorder.append(request.httpMethod ?? "")
+            if request.httpMethod == "GET" {
+                XCTAssertEqual(request.url?.path, "/v8/management/config/access/api-keys")
+                return StubURLProtocol.dataResponse(request, status: 200, data: Data(#"["a+b","other"]"#.utf8))
+            }
+            XCTAssertEqual(request.url?.path, "/v0/management/api-keys")
+            XCTAssertEqual(request.url?.query, "value=a%2Bb")
+            return StubURLProtocol.jsonResponse(request, status: 200, object: [:])
+        }
+        try await makeClient().deleteAPIKey("a+b")
+        XCTAssertEqual(recorder.values(), ["GET", "DELETE"])
+    }
+
+    func testAPIKeyWriteHonorsConfigConflict() async throws {
+        let recorder = StringRecorder()
+        StubURLProtocol.handler = { request in
+            recorder.append(request.httpMethod ?? "")
+            XCTAssertEqual(request.url?.path, "/v8/management/config/access/api-keys")
+            XCTAssertNil(request.url?.query)
+            if request.httpMethod == "GET" {
+                return StubURLProtocol.dataResponse(request, status: 200, data: Data(#"["old"]"#.utf8), headers: ["ETag": #""rev""#])
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-Match"), #""rev""#)
+            return StubURLProtocol.jsonResponse(request, status: 412, object: ["error": "precondition_failed"])
+        }
+        do {
+            try await makeClient().addAPIKey("test-value")
+            XCTFail("Concurrent edits must be surfaced")
+        } catch PoolClientError.httpStatus(412, _) {}
+        XCTAssertEqual(recorder.values(), ["GET", "PUT"])
     }
 
     private func makeClient() -> CLIProxyAPIClient {
@@ -569,7 +805,7 @@ private final class StringRecorder: @unchecked Sendable {
     }
 }
 
-private final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+private final class StubURLProtocol: URLProtocol {
     static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
 
     override class func canInit(with request: URLRequest) -> Bool { true }

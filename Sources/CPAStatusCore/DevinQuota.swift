@@ -68,15 +68,6 @@ public enum QuotaObservation: Equatable, Sendable {
     case server(Date?)
 }
 
-struct DevinRefreshResponse: Decodable, Sendable {
-    let ok: Bool
-    let auth: RefreshedAccount
-
-    struct RefreshedAccount: Decodable, Sendable {
-        let quota: DevinQuota
-    }
-}
-
 private extension String {
     var nilIfEmpty: String? { isEmpty ? nil : self }
 }

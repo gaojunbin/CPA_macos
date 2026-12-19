@@ -81,7 +81,7 @@ public enum ModelRoutingResolver {
     ///
     /// - no configured prefix: the alias is exposed once;
     /// - prefix + force=false: both `alias` and `prefix/alias` are exposed;
-    /// - prefix + force=true: only `prefix/alias` is exposed.
+    /// - prefix + force=true: keep the bare alias only when it equals the prefix.
     public static func expand(
         _ route: ModelRouteDefinition,
         forceModelPrefix: Bool
@@ -91,7 +91,7 @@ public enum ModelRoutingResolver {
         }
 
         let prefixedID = "\(prefix)/\(route.alias)"
-        if forceModelPrefix {
+        if forceModelPrefix && prefix != route.alias {
             return [route.resolvingPublicModelID(prefixedID)]
         }
         return [

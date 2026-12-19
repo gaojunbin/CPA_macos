@@ -9,12 +9,14 @@ import Foundation
 /// The flow here is fully manual: the app shows the authorization link to copy (the user may
 /// open it in any browser), and for redirect-based providers the user pastes the redirected
 /// `http://localhost:<port>/…` URL back into the app, which forwards it to the (possibly remote)
-/// management server. Kimi and current xAI/Grok use device flows with no redirect, so they only need polling.
+/// management server. Device flows such as Copilot only need polling.
 /// `callbackPort` is kept to hint the expected localhost address in the paste field.
 public enum OAuthProvider: String, CaseIterable, Sendable {
     case codex
     case claude
     case antigravity
+    case copilot
+    case googleUltra = "google-ultra"
     case xai
     case kimi
     case devin
@@ -23,6 +25,8 @@ public enum OAuthProvider: String, CaseIterable, Sendable {
 
     public var displayName: String {
         switch self {
+        case .copilot: return "GitHub Copilot"
+        case .googleUltra: return "Google AI Ultra"
         case .codex: return "Codex"
         case .claude: return "Claude"
         case .antigravity: return "Antigravity"
@@ -35,42 +39,21 @@ public enum OAuthProvider: String, CaseIterable, Sendable {
     }
 
     /// `provider` value for the shared `/v8/management/oauth/auth-url` login endpoint.
-    public var authProvider: String {
-        switch self {
-        case .codex: return "codex"
-        case .claude: return "claude"
-        case .antigravity: return "antigravity"
-        case .xai: return "xai"
-        case .kimi: return "kimi"
-        case .devin: return "devin"
-        case .meta: return "meta"
-        case .kimiAI: return "kimi-ai"
-        }
-    }
+    public var authProvider: String { rawValue }
 
-    /// Canonical provider identifier expected by `/v8/management/oauth/callback`.
-    public var callbackProvider: String {
-        switch self {
-        case .codex: return "codex"
-        case .claude: return "anthropic"
-        case .antigravity: return "antigravity"
-        case .xai: return "xai"
-        case .kimi: return "kimi"
-        case .devin: return "devin"
-        case .meta: return "meta"
-        case .kimiAI: return "kimi-ai"
-        }
-    }
+    /// Canonical provider identifier expected by the callback endpoint.
+    public var callbackProvider: String { self == .claude ? "anthropic" : rawValue }
 
     /// Loopback port the upstream OAuth app redirects to, matching the hardcoded redirect URIs
     /// in CLIProxyAPI's auth packages. Devin uses the server-configured port instead.
     public var callbackPort: UInt16? {
         switch self {
+        case .googleUltra: return 8787
         case .codex: return 1455          // http://localhost:1455/auth/callback
         case .claude: return 54545        // http://localhost:54545/callback
         case .antigravity: return 51121   // http://localhost:51121/oauth-callback
         case .xai: return nil             // RFC 8628 device flow in current CLIProxyAPI
-        case .kimi, .kimiAI, .meta: return nil
+        case .kimi, .kimiAI, .meta, .copilot: return nil
         case .devin: return nil           // Dynamic server port; still an authorization-code flow.
         }
     }
@@ -79,7 +62,7 @@ public enum OAuthProvider: String, CaseIterable, Sendable {
     /// the upstream token endpoint, so the client never captures a redirect.
     public var usesDeviceFlow: Bool {
         switch self {
-        case .xai, .kimi, .kimiAI, .meta: return true
+        case .xai, .kimi, .kimiAI, .meta, .copilot: return true
         default: return false
         }
     }

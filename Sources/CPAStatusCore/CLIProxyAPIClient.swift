@@ -57,7 +57,7 @@ public struct CLIProxyAPIClient: Sendable {
     // newer models from clients below Hub 2.23.0.
     private static let antigravityUserAgent = "antigravity/hub/2.23.0 darwin/arm64"
     // cli-chat-proxy rejects Grok CLI versions below 1.0.13 with HTTP 426.
-    private static let xaiClientVersion = "1.0.46"
+    private static let xaiClientVersion = "1.0.70"
     private static let xaiBillingWeeklyURL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
     private static let xaiBillingMonthlyURL = "https://cli-chat-proxy.grok.com/v1/billing"
     private static let claudeUserAgent = "claude-cli/2.1.280 (external, cli)"
@@ -65,9 +65,17 @@ public struct CLIProxyAPIClient: Sendable {
         "codex-tui/0.149.1 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.149.1)"
     private static let metaQuotaURL = "https://api.meta.ai/muse-code/key"
 
-    public init(settings: AppSettings, session: URLSession = .shared, timeout: TimeInterval = 45) {
+    private static let managementSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    public init(settings: AppSettings, session: URLSession? = nil, timeout: TimeInterval = 45) {
         self.settings = settings
-        self.session = session
+        self.session = session ?? Self.managementSession
         self.timeout = timeout
     }
 
@@ -85,20 +93,28 @@ public struct CLIProxyAPIClient: Sendable {
 
         var pools: [ProviderPool] = []
         for (providerKey, files) in grouped {
+            try Task.checkCancellation()
             let providerInfo = ProviderCatalog.info(for: providerKey)
-            let sortedFiles = files.sorted {
-                $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
-            }
             let accounts: [AccountQuota]
             if providerInfo.supportsUsage {
-                accounts = await fetchAccountQuotas(sortedFiles, details: details)
+                accounts = await fetchAccountQuotas(files, details: details)
             } else {
-                accounts = sortedFiles.map { AccountQuota(auth: $0, usage: nil, errorMessage: nil, detail: details[$0.id]) }
+                accounts = files.map { AccountQuota(auth: $0, usage: nil, errorMessage: nil, detail: details[$0.id]) }
             }
-            pools.append(ProviderPool(provider: providerInfo, accounts: accounts, fetchedAt: now))
+            // Identical display names must keep their ring positions across concurrent refreshes.
+            let sorted = accounts.sorted { left, right in
+                let order = left.auth.displayName.localizedCaseInsensitiveCompare(right.auth.displayName)
+                if order != .orderedSame { return order == .orderedAscending }
+                if left.id != right.id { return left.id < right.id }
+                return left.auth.authIndex < right.auth.authIndex
+            }
+            pools.append(ProviderPool(provider: providerInfo, accounts: sorted, fetchedAt: now))
         }
 
-        let groupedConfig = Dictionary(grouping: await configChannels.accounts) { account in
+        let channels = await configChannels.accounts
+        let hasPrefixes = channels.contains { $0.auth.prefix?.isEmpty == false }
+        let forceModelPrefix = hasPrefixes ? await fetchRoutingPolicy().forcePrefix : false
+        let groupedConfig = Dictionary(grouping: channels) { account in
             ProviderCatalog.info(for: account.auth.normalizedProvider).key
         }
         for (providerKey, channelAccounts) in groupedConfig {
@@ -109,7 +125,7 @@ public struct CLIProxyAPIClient: Sendable {
                     usage: nil,
                     errorMessage: nil,
                     detail: AccountDetail(dict: Self.configDetailDict(for: account)),
-                    configModels: account.models
+                    configModels: account.advertisedModels(forceModelPrefix: forceModelPrefix)
                 )
             }
             pools.append(ProviderPool(provider: providerInfo, accounts: accounts, fetchedAt: now))
@@ -122,6 +138,7 @@ public struct CLIProxyAPIClient: Sendable {
             return lhs.provider.displayName.localizedCaseInsensitiveCompare(rhs.provider.displayName) == .orderedAscending
         }
 
+        try Task.checkCancellation()
         return PoolSnapshot(providers: pools, fetchedAt: now)
     }
 
@@ -129,7 +146,7 @@ public struct CLIProxyAPIClient: Sendable {
     /// screen's 账号信息 card has something truthful to show.
     private static func configDetailDict(for account: ConfigChannelAccount) -> [String: Any] {
         var dict: [String: Any] = ["source": "config"]
-        if let baseURL = account.baseURL, !baseURL.isEmpty {
+        if let baseURL = ModelRoutingResolver.sanitizedEndpoint(account.baseURL) {
             dict["note"] = baseURL
         }
         return dict
@@ -177,14 +194,7 @@ public struct CLIProxyAPIClient: Sendable {
         }
         // Multiple virtual accounts can share a filename; the server also accepts the unique auth ID.
         let queryName = auth.id.isEmpty ? auth.name : auth.id
-        var components = URLComponents(
-            url: try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/credentials/models"),
-            resolvingAgainstBaseURL: false
-        )
-        components?.queryItems = [URLQueryItem(name: "name", value: queryName)]
-        guard let url = components?.url else {
-            throw PoolClientError.invalidResponse("invalid models URL")
-        }
+        let url = try managementURL(path: "/v8/management/credentials/models", parameter: "name", value: queryName)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         applyManagementHeaders(to: &request)
@@ -200,8 +210,18 @@ public struct CLIProxyAPIClient: Sendable {
     /// list, so they are read from their own config endpoints and merged in.
     public func fetchModelPool() async throws -> ModelPoolSnapshot {
         async let configChannels = fetchConfigChannelAccounts()
-        async let forcePrefixRoot = fetchOptionalManagementJSON(path: "/v0/management/force-model-prefix")
-        let authFiles = try await fetchAuthFiles().filter { !$0.disabled && !$0.unavailable }
+        async let routing = fetchRoutingPolicy()
+        let files = try await fetchAuthFiles()
+        return await buildModelPool(
+            files: files, config: await configChannels,
+            forceModelPrefix: await routing.forcePrefix
+        )
+    }
+
+    private func buildModelPool(
+        files: [AuthFile], config: ConfigChannelFetch, forceModelPrefix: Bool
+    ) async -> ModelPoolSnapshot {
+        let authFiles = files.filter { !$0.isDisabled && !$0.unavailable }
 
         var results: [AuthModelsResult] = []
         let batchSize = 8
@@ -228,17 +248,8 @@ public struct CLIProxyAPIClient: Sendable {
             start += batchSize
         }
 
-        let config = await configChannels
-        let forceModelPrefix = boolValue((await forcePrefixRoot)?["force-model-prefix"]) ?? false
         results.append(contentsOf: config.accounts.map { account in
-            let models: [CPAModelDefinition]
-            if forceModelPrefix, let prefix = account.auth.prefix, !prefix.isEmpty {
-                let requiredPrefix = prefix.lowercased() + "/"
-                models = account.models.filter { $0.id.lowercased().hasPrefix(requiredPrefix) }
-            } else {
-                models = account.models
-            }
-            return AuthModelsResult(auth: account.auth, models: models)
+            AuthModelsResult(auth: account.auth, models: account.advertisedModels(forceModelPrefix: forceModelPrefix))
         })
         results.append(contentsOf: config.failedSections.map { ConfigChannelSynthesizer.failureResult(providerKey: $0) })
         return ModelPoolAggregator.aggregate(results)
@@ -249,30 +260,23 @@ public struct CLIProxyAPIClient: Sendable {
     public func fetchModelRoutingSnapshot() async throws -> ModelRoutingSnapshot {
         async let authTask = fetchAuthFilesAndDetails()
         async let configTask = fetchConfigChannelAccounts()
-        async let modelPoolTask = fetchModelPool()
-        async let aliasesTask = fetchOptionalManagementJSON(path: "/v0/management/oauth-model-alias")
-        async let excludedTask = fetchOptionalManagementJSON(path: "/v0/management/oauth-excluded-models")
-        async let strategyTask = fetchOptionalManagementJSON(path: "/v0/management/routing/strategy")
-        async let forcePrefixTask = fetchOptionalManagementJSON(path: "/v0/management/force-model-prefix")
+        async let aliasesTask = fetchOptionalManagementJSON(path: "/v8/management/config/oauth/model-alias")
+        async let excludedTask = fetchOptionalManagementJSON(path: "/v8/management/config/oauth/excluded-models")
+        async let routingTask = fetchRoutingPolicy()
 
         let authResult = try await authTask
         let authFiles = authResult.files
-        let routingAuthFiles = authFiles.filter { !$0.disabled }
+        let routingAuthFiles = authFiles.filter { !$0.isDisabled }
         let downloadableRoutingAuthFiles = routingAuthFiles.filter {
             authResult.details[$0.id]?.runtimeOnly != true
         }
         async let accountOverridesTask = fetchOAuthAccountRoutingOverrides(downloadableRoutingAuthFiles)
         let config = await configTask
-        let modelPool = try await modelPoolTask
-        let aliasesRoot = await aliasesTask ?? [:]
-        let excludedRoot = await excludedTask ?? [:]
-        let strategyRoot = await strategyTask ?? [:]
-        let forcePrefixRoot = await forcePrefixTask ?? [:]
-        let forceModelPrefix = boolValue(forcePrefixRoot["force-model-prefix"]) ?? false
+        let (strategy, forceModelPrefix) = await routingTask
+        let modelPool = await buildModelPool(files: authFiles, config: config, forceModelPrefix: forceModelPrefix)
         let accountOverrides = await accountOverridesTask
-
-        let aliases = OAuthModelRoutingParser.aliases(root: aliasesRoot)
-        let excluded = OAuthModelRoutingParser.excludedModels(root: excludedRoot)
+        let aliases = OAuthModelRoutingParser.aliases(root: ["oauth-model-alias": await aliasesTask ?? [:]])
+        let excluded = OAuthModelRoutingParser.excludedModels(root: ["oauth-excluded-models": await excludedTask ?? [:]])
         var allKeys = Set<String>()
         var authByKey: [String: [AuthFile]] = [:]
         var configByKey: [String: [ConfigChannelAccount]] = [:]
@@ -339,7 +343,7 @@ public struct CLIProxyAPIClient: Sendable {
                     ModelRoutingResolver.effectivePriority(for: $0, accountOverrides: accountOverrides)
                 } + configs.compactMap { $0.auth.priority }
             )).sorted(by: >)
-            let baseURLs = Self.uniqueStrings(configs.compactMap(\.baseURL))
+            let baseURLs = Self.uniqueStrings(configs.compactMap { ModelRoutingResolver.sanitizedEndpoint($0.baseURL) })
             let proxyURLs = Self.uniqueStrings(
                 auths.compactMap {
                     ModelRoutingResolver.effectiveProxyURL(for: $0, accountOverrides: accountOverrides)
@@ -349,7 +353,7 @@ public struct CLIProxyAPIClient: Sendable {
                 ModelRoutingResolver.effectiveNote(for: $0, accountOverrides: accountOverrides)
             })
             let mergedExcludedModels = ModelRoutingResolver.mergedExcludedModels(
-                global: excludedByKey[key] ?? [],
+                global: (excludedByKey[key] ?? []) + configs.flatMap(\.excludedPatterns),
                 auths: auths,
                 accountOverrides: accountOverrides
             )
@@ -376,7 +380,7 @@ public struct CLIProxyAPIClient: Sendable {
         }
 
         return ModelRoutingSnapshot(
-            strategy: firstString(strategyRoot["strategy"]) ?? "round-robin",
+            strategy: strategy,
             forceModelPrefix: forceModelPrefix,
             providers: providers,
             failedSections: config.failedSections
@@ -410,7 +414,9 @@ public struct CLIProxyAPIClient: Sendable {
 
     private func compatChannelAccounts() async -> (accounts: [ConfigChannelAccount], failedSection: String?) {
         do {
-            let root = try await fetchManagementJSON(path: "/v0/management/openai-compatibility")
+            let root = try await configGroups(
+                path: "/v8/management/config/api-keys/openai-compatibility", key: "openai-compatibility"
+            )
             return (ConfigChannelSynthesizer.compatAccounts(root: root), nil)
         } catch {
             return ([], Self.isNotFound(error) ? nil : "openai-compatibility")
@@ -419,7 +425,7 @@ public struct CLIProxyAPIClient: Sendable {
 
     private func apiKeyChannelAccounts(kind: APIKeyChannelKind) async -> (accounts: [ConfigChannelAccount], failedSection: String?) {
         do {
-            let root = try await fetchManagementJSON(path: kind.managementPath)
+            let root = try await configGroups(path: kind.managementPath, key: kind.rawValue)
             let entries = ConfigChannelSynthesizer.apiKeyEntries(kind: kind, root: root)
             guard !entries.isEmpty else { return ([], nil) }
             var staticModels: [CPAModelDefinition] = []
@@ -443,20 +449,30 @@ public struct CLIProxyAPIClient: Sendable {
         return try JSONDecoder().decode(ModelsResponse.self, from: data).models
     }
 
-    private func fetchManagementJSON(path: String) async throws -> [String: Any] {
+    private func managementData(path: String) async throws -> Data {
         let url = try Self.managementURL(baseURL: settings.baseURL, path: path)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         applyManagementHeaders(to: &request)
-        let data = try await data(for: request)
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw PoolClientError.invalidResponse("\(path) did not return a JSON object")
+        return try await data(for: request)
+    }
+
+    private func configGroups(path: String, key: String) async throws -> [String: Any] {
+        let data = try await managementData(path: path)
+        guard let groups = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            throw PoolClientError.invalidResponse("Invalid configuration groups")
         }
-        return object
+        return [key: groups]
+    }
+
+    private func fetchRoutingPolicy() async -> (strategy: String, forcePrefix: Bool) {
+        let routing = await fetchOptionalManagementJSON(path: "/v8/management/config/routing")
+        return (firstString(routing?["strategy"]) ?? "round-robin", boolValue(routing?["force-model-prefix"]) ?? false)
     }
 
     private func fetchOptionalManagementJSON(path: String) async -> [String: Any]? {
-        try? await fetchManagementJSON(path: path)
+        guard let data = try? await managementData(path: path) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     }
 
     private static func canonicalRoutingKey(_ raw: String) -> String {
@@ -488,7 +504,7 @@ public struct CLIProxyAPIClient: Sendable {
     private func fetchOAuthAccountRoutingOverrides(
         _ authFiles: [AuthFile]
     ) async -> [String: OAuthAccountRoutingOverride] {
-        let candidates = authFiles.filter { Self.downloadableAuthJSONName(for: $0) != nil }
+        let candidates = authFiles.filter { !$0.runtimeOnly && Self.downloadableAuthJSONName($0.name) != nil }
         guard !candidates.isEmpty else { return [:] }
 
         var overrides: [String: OAuthAccountRoutingOverride] = [:]
@@ -524,9 +540,9 @@ public struct CLIProxyAPIClient: Sendable {
     private func fetchOAuthAccountRoutingOverride(
         for auth: AuthFile
     ) async -> OAuthAccountRoutingOverride? {
-        guard let name = Self.downloadableAuthJSONName(for: auth) else { return nil }
+        guard let name = Self.downloadableAuthJSONName(auth.name) else { return nil }
         do {
-            let url = try Self.authFileDownloadURL(baseURL: settings.baseURL, name: name)
+            let url = try managementURL(path: "/v8/management/credentials/download", parameter: "name", value: name)
             var request = URLRequest(url: url, timeoutInterval: timeout)
             request.httpMethod = "GET"
             applyManagementHeaders(to: &request)
@@ -540,8 +556,8 @@ public struct CLIProxyAPIClient: Sendable {
         }
     }
 
-    private static func downloadableAuthJSONName(for auth: AuthFile) -> String? {
-        let name = auth.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static func downloadableAuthJSONName(_ filename: String) -> String? {
+        let name = filename.trimmingCharacters(in: .whitespacesAndNewlines)
         guard name.lowercased().hasSuffix(".json"),
               !name.contains("/"),
               !name.contains("\\")
@@ -549,23 +565,6 @@ public struct CLIProxyAPIClient: Sendable {
             return nil
         }
         return name
-    }
-
-    private static func authFileDownloadURL(baseURL: String, name: String) throws -> URL {
-        var components = URLComponents(
-            url: try managementURL(baseURL: baseURL, path: "/v8/management/credentials/download"),
-            resolvingAgainstBaseURL: false
-        )
-        var unreserved = CharacterSet.alphanumerics
-        unreserved.insert(charactersIn: "-._~")
-        guard let encodedName = name.addingPercentEncoding(withAllowedCharacters: unreserved) else {
-            throw PoolClientError.invalidResponse("invalid auth-file download name")
-        }
-        components?.percentEncodedQuery = "name=\(encodedName)"
-        guard let url = components?.url else {
-            throw PoolClientError.invalidResponse("invalid auth-file download URL")
-        }
-        return url
     }
 
     private static func isNotFound(_ error: Error) -> Bool {
@@ -578,10 +577,19 @@ public struct CLIProxyAPIClient: Sendable {
     /// Re-fetches live quota for a single account (used by the detail screen's refresh button).
     /// Carries the previously parsed `detail` through unchanged.
     public func refreshUsage(for auth: AuthFile, detail: AccountDetail? = nil) async -> AccountQuota {
-        guard ProviderCatalog.info(for: auth.normalizedProvider).supportsUsage else {
-            return AccountQuota(auth: auth, usage: nil, errorMessage: nil, detail: detail)
+        await quota(for: auth, detail: detail)
+    }
+
+    private func managementURL(path: String, parameter: String, value: String) throws -> URL {
+        let base = try Self.managementURL(baseURL: settings.baseURL, path: path)
+        guard var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+            throw PoolClientError.invalidBaseURL(settings.baseURL)
         }
-        return await quota(for: auth, detail: detail)
+        components.queryItems = [URLQueryItem(name: parameter, value: value)]
+        // Go decodes an unescaped plus as a space, including in email addresses and typed keys.
+        components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        guard let url = components.url else { throw PoolClientError.invalidResponse("invalid management URL") }
+        return url
     }
 
     public static func managementURL(baseURL: String, path: String) throws -> URL {
@@ -617,7 +625,7 @@ public struct CLIProxyAPIClient: Sendable {
         var output: [AccountQuota] = []
         let batchSize = 8
         var start = 0
-        while start < authFiles.count {
+        while start < authFiles.count && !Task.isCancelled {
             let batch = Array(authFiles[start..<Swift.min(start + batchSize, authFiles.count)])
             let results = await withTaskGroup(of: AccountQuota.self, returning: [AccountQuota].self) { group in
                 for auth in batch {
@@ -636,17 +644,15 @@ public struct CLIProxyAPIClient: Sendable {
             start += batchSize
         }
 
-        return output.sorted {
-            $0.auth.displayName.localizedCaseInsensitiveCompare($1.auth.displayName) == .orderedAscending
-        }
+        return output
     }
 
     private func quota(for auth: AuthFile, detail: AccountDetail? = nil) async -> AccountQuota {
+        if auth.isDisabled || !auth.supportsLiveQuota {
+            return AccountQuota(auth: auth, usage: nil, errorMessage: nil, detail: detail)
+        }
         if auth.authIndex.isEmpty {
             return AccountQuota(auth: auth, usage: nil, errorMessage: "missing auth_index", detail: detail)
-        }
-        if auth.disabled {
-            return AccountQuota(auth: auth, usage: nil, errorMessage: nil, detail: detail)
         }
 
         do {
@@ -658,6 +664,12 @@ public struct CLIProxyAPIClient: Sendable {
     }
 
     private func fetchUsage(auth: AuthFile) async throws -> UsageSnapshot {
+        if auth.providerKey == "google-ultra" {
+            return try await fetchGoogleUltraUsage(index: auth.authIndex)
+        }
+        if auth.providerKey == "copilot" {
+            return try await fetchCopilotUsage(name: auth.name, index: auth.authIndex)
+        }
         if auth.isDevin {
             return try await fetchDevinUsage(auth: auth)
         }
@@ -741,10 +753,11 @@ public struct CLIProxyAPIClient: Sendable {
 
         async let subscriptionTask = fetchAntigravitySubscription(auth: auth, headers: headers)
         var lastError: Error?
-        var emptySnapshot: UsageSnapshot?
+        var summary = UsageParser.AntigravityGroups()
         var sawSuccessfulResponse = false
 
         for url in Self.antigravityQuotaURLs {
+            try Task.checkCancellation()
             let payload = APICallRequest(
                 authIndex: auth.authIndex,
                 method: "POST",
@@ -761,30 +774,22 @@ public struct CLIProxyAPIClient: Sendable {
                 }
 
                 sawSuccessfulResponse = true
-                let quotaObject = Self.jsonObject(from: envelope.body) ?? [:]
-                let subscriptionObject = await subscriptionTask ?? [:]
-                let combined: [String: Any] = [
-                    "_provider": "antigravity",
-                    "quota": quotaObject,
-                    "subscription": subscriptionObject
-                ]
-                if let snapshot = UsageParser.parse(try jsonString(combined)) {
-                    if snapshot.hasQuotaSignal {
-                        return snapshot
-                    }
-                    emptySnapshot = snapshot
-                } else {
-                    lastError = PoolClientError.invalidResponse("empty Antigravity quota summary")
-                }
+                guard let groups = Self.jsonObject(from: envelope.body)?["groups"] as? [Any] else { continue }
+                summary.append(groups)
+                if summary.hasGemini { break }
             } catch {
                 lastError = error
             }
         }
 
+        let snapshot = await UsageParser.antigravitySummary(groups: summary.groups, subscription: subscriptionTask)
+        if sawSuccessfulResponse && snapshot.hasQuotaSignal { return snapshot }
+
         // Older CLIProxyAPI deployments and cached management panels still use the
         // model-map endpoint. Keep it as a compatibility fallback after the current
         // summary endpoint has been attempted.
         for url in Self.antigravityLegacyModelURLs {
+            try Task.checkCancellation()
             let payload = APICallRequest(
                 authIndex: auth.authIndex,
                 method: "POST",
@@ -808,12 +813,7 @@ public struct CLIProxyAPIClient: Sendable {
         }
 
         if sawSuccessfulResponse {
-            return emptySnapshot ?? UsageSnapshot(
-                planType: nil,
-                primary: nil,
-                weekly: nil,
-                rawStatus: "empty_models"
-            )
+            return snapshot
         }
 
         throw lastError ?? PoolClientError.invalidResponse("empty Antigravity model quota")
@@ -905,28 +905,114 @@ public struct CLIProxyAPIClient: Sendable {
         throw PoolClientError.invalidResponse("empty Claude quota")
     }
 
+    private func fetchGoogleUltraUsage(index: String) async throws -> UsageSnapshot {
+        let path = "/v8/management/config/oauth/providers/google-ultra/client-version"
+        let data = try await managementData(path: path)
+        guard let version = try? JSONDecoder().decode(String.self, from: data),
+              !version.trimmingCharacters(in: .whitespaces).isEmpty,
+              version.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw PoolClientError.invalidResponse("Google AI Ultra 缺少客户端版本")
+        }
+        let envelope = try await fetchAPICallEnvelope(payload: APICallRequest(
+            authIndex: index, method: "GET",
+            url: "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota",
+            header: ["Authorization": "Bearer $TOKEN$", "Accept": "application/json",
+                     "User-Agent": version, "x-goog-api-client": version], data: nil
+        ))
+        guard (200..<300).contains(envelope.statusCode), let root = Self.jsonObject(from: envelope.body),
+              let usage = UsageParser.googleUltra(root) else {
+            throw PoolClientError.invalidResponse("无法读取 Google AI Ultra 额度")
+        }
+        return usage
+    }
+
+    private func fetchCopilotUsage(name: String, index: String) async throws -> UsageSnapshot {
+        // The GitHub account endpoint requires the OAuth token, not the inference token.
+        // Keep it local to this call and suppress transport errors containing response bodies.
+        guard let body = try? await downloadAuthFile(named: name),
+              let credential = Self.jsonObject(from: body), credential["type"] as? String == "copilot",
+              let token = credential["refresh_token"] as? String, !token.isEmpty,
+              token.range(of: #"\A[A-Za-z0-9._~-]+\z"#, options: .regularExpression) != nil,
+              let envelope = try? await fetchAPICallEnvelope(payload: APICallRequest(
+                authIndex: index, method: "GET", url: "https://api.github.com/copilot_internal/user",
+                header: ["Authorization": "Bearer \(token)", "User-Agent": "copilot/1.0.114",
+                         "Accept": "application/json"], data: nil
+              )),
+              (200..<300).contains(envelope.statusCode), let root = Self.jsonObject(from: envelope.body),
+              let usage = UsageParser.copilot(root) else {
+            throw PoolClientError.invalidResponse("无法读取 GitHub Copilot 额度")
+        }
+        return usage
+    }
+
     private func fetchDevinUsage(auth: AuthFile) async throws -> UsageSnapshot {
-        let url = try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/credentials/refresh")
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = "POST"
-        applyManagementHeaders(to: &request)
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["name": auth.name, "auth_index": auth.authIndex])
-        let response = try JSONDecoder().decode(DevinRefreshResponse.self, from: await data(for: request))
-        guard response.ok else { throw PoolClientError.invalidResponse("Devin refresh did not complete") }
-        return response.auth.quota.usage()
+        let metadata = [
+            "ideName": "chisel", "ideVersion": "3000.10.21", "apiKey": "$TOKEN$",
+            "locale": "en", "os": "darwin", "extensionVersion": "3000.10.21", "clientName": "chisel"
+        ]
+        let envelope = try await fetchAPICallEnvelope(payload: APICallRequest(
+            authIndex: auth.authIndex, method: "POST",
+            url: "https://server.codeium.com/exa.seat_management_pb.SeatManagementService/GetUserStatus",
+            header: ["Content-Type": "application/json", "Connect-Protocol-Version": "1"],
+            data: try jsonString(["metadata": metadata])
+        ))
+        guard (200..<300).contains(envelope.statusCode), let root = Self.jsonObject(from: envelope.body),
+              let usage = UsageParser.devin(root) else {
+            throw PoolClientError.invalidResponse("无法读取 Devin 额度")
+        }
+        return usage
     }
 
     private func fetchKimiUsage(auth: AuthFile) async throws -> UsageSnapshot {
+        guard let base = await kimiBaseURL(name: auth.name, provider: auth.providerKey) else {
+            throw PoolClientError.invalidResponse("无法确定 Kimi 额度域名")
+        }
+        let index = auth.authIndex
+        let envelope = try await fetchAPICallEnvelope(payload: APICallRequest(
+            authIndex: index, method: "GET", url: base + "/usages",
+            header: ["Authorization": "Bearer $TOKEN$"], data: nil
+        ))
+        guard (200..<300).contains(envelope.statusCode),
+              let usage = Self.jsonObject(from: envelope.body) else {
+            throw PoolClientError.invalidResponse("无法读取 Kimi 额度")
+        }
+        let plan = await kimiPlanName(base: base, index: index)
+        guard let snapshot = UsageParser.parseKimiPayload(usage, planName: plan) else {
+            throw PoolClientError.invalidResponse("Kimi 额度数据无效")
+        }
+        return snapshot
+    }
+
+    /// Use credential metadata only to select one of the two trusted coding hosts.
+    private func kimiBaseURL(name: String, provider: String) async -> String? {
+        guard let body = try? await downloadAuthFile(named: name),
+              let file = Self.jsonObject(from: body) else { return nil }
+        let ai = "https://api.kimi.ai/coding/v1"
+        let com = "https://api.kimi.com/coding/v1"
+        func domain(_ value: String?) -> String? {
+            guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return nil }
+            if ["ai", "kimi-ai", "kimi.ai"].contains(value) || value.hasSuffix(".kimi.ai") { return ai }
+            if ["com", "kimi", "kimi.com"].contains(value) || value.hasSuffix(".kimi.com") { return com }
+            return nil
+        }
+        if let explicit = firstString(file["domain"] as? String) { return domain(explicit) ?? com }
+        if let raw = (file["base_url"] ?? file["base-url"]) as? String,
+           let host = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines))?.host?.lowercased() {
+            if host == "kimi.ai" || host.hasSuffix(".kimi.ai") { return ai }
+            if host == "kimi.com" || host.hasSuffix(".kimi.com") { return com }
+        }
+        return domain(file["type"] as? String) ?? domain(provider)
+    }
+
+    private func kimiPlanName(base: String, index: String) async -> String? {
         let payload = APICallRequest(
-            authIndex: auth.authIndex,
-            method: "GET",
-            url: auth.providerKey == "kimi-ai"
-                ? "https://api.kimi.ai/coding/v1/usages" : "https://api.kimi.com/coding/v1/usages",
-            header: ["Authorization": "Bearer $TOKEN$"],
-            data: nil
+            authIndex: index, method: "GET", url: base + "/me",
+            header: ["Authorization": "Bearer $TOKEN$", "Accept": "application/json"], data: nil
         )
-        return try await fetchUsageViaAPICall(payload: payload)
+        guard let result = try? await fetchAPICallEnvelope(payload: payload, requestTimeout: 8),
+              (200..<300).contains(result.statusCode), let profile = Self.jsonObject(from: result.body),
+              firstString(profile["user_id"] as? String) != nil else { return nil }
+        return firstString(profile["user_level_name"] as? String)
     }
 
     /// Meta's quota endpoint takes the persisted DCA token, not the LLM key behind `$TOKEN$`.
@@ -1022,22 +1108,12 @@ public struct CLIProxyAPIClient: Sendable {
         try? await fetchAPICallEnvelope(payload: payload)
     }
 
-    private func fetchUsageViaAPICall(payload: APICallRequest) async throws -> UsageSnapshot {
-        let envelope = try await fetchAPICallEnvelope(payload: payload)
-        if (200..<300).contains(envelope.statusCode),
-           let snapshot = UsageParser.parse(envelope.body) {
-            return snapshot
-        }
-        if let snapshot = UsageParser.parse(envelope.body) {
-            return snapshot
-        }
-        throw PoolClientError.httpStatus(envelope.statusCode, envelope.body)
-    }
-
-    private func fetchAPICallEnvelope(payload: APICallRequest) async throws -> APICallEnvelope {
+    private func fetchAPICallEnvelope(
+        payload: APICallRequest, requestTimeout: TimeInterval? = nil
+    ) async throws -> APICallEnvelope {
         var request = URLRequest(
             url: try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/requests/api-call"),
-            timeoutInterval: timeout
+            timeoutInterval: requestTimeout ?? timeout
         )
         request.httpMethod = "POST"
         applyManagementHeaders(to: &request)
@@ -1051,10 +1127,10 @@ public struct CLIProxyAPIClient: Sendable {
                 return try decodeAPICallEnvelope(data)
             } catch {
                 lastError = error
-                if attempt == 2 || !shouldRetry(error: error) {
+                if requestTimeout != nil || attempt == 2 || !shouldRetry(error: error) {
                     break
                 }
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                try await Task.sleep(nanoseconds: 700_000_000)
             }
         }
         throw lastError ?? PoolClientError.invalidResponse("empty quota response")
@@ -1065,7 +1141,7 @@ public struct CLIProxyAPIClient: Sendable {
            !projectID.isEmpty {
             return projectID
         }
-        if let body = try? await downloadAuthFile(named: auth.name),
+        if !auth.runtimeOnly, let body = try? await downloadAuthFile(named: auth.name),
            let projectID = Self.projectID(fromAuthFileBody: body) {
             return projectID
         }
@@ -1073,7 +1149,7 @@ public struct CLIProxyAPIClient: Sendable {
     }
 
     private func xaiUserID(for auth: AuthFile) async -> String? {
-        guard let body = try? await downloadAuthFile(named: auth.name),
+        guard !auth.runtimeOnly, let body = try? await downloadAuthFile(named: auth.name),
               let data = body.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
@@ -1091,7 +1167,10 @@ public struct CLIProxyAPIClient: Sendable {
     }
 
     private func downloadAuthFile(named name: String) async throws -> String {
-        let url = try Self.authFileDownloadURL(baseURL: settings.baseURL, name: name)
+        guard let trimmed = Self.downloadableAuthJSONName(name) else {
+            throw PoolClientError.invalidResponse("invalid credential filename")
+        }
+        let url = try managementURL(path: "/v8/management/credentials/download", parameter: "name", value: trimmed)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         applyManagementHeaders(to: &request)
@@ -1147,6 +1226,10 @@ public struct CLIProxyAPIClient: Sendable {
     }
 
     private func data(for request: URLRequest) async throws -> Data {
+        try await response(for: request).0
+    }
+
+    private func response(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw PoolClientError.invalidResponse("missing HTTP response")
@@ -1155,10 +1238,12 @@ public struct CLIProxyAPIClient: Sendable {
             let body = String(data: data, encoding: .utf8) ?? ""
             throw PoolClientError.httpStatus(http.statusCode, body)
         }
-        return data
+        return (data, http)
     }
 
     private func applyManagementHeaders(to request: inout URLRequest) {
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue("Bearer \(settings.managementKey.trimmingCharacters(in: .whitespacesAndNewlines))", forHTTPHeaderField: "Authorization")
         request.setValue("CPAStatusBar/1.0", forHTTPHeaderField: "User-Agent")
     }
@@ -1248,14 +1333,7 @@ public extension CLIProxyAPIClient {
     /// while device providers are completed by server-side polling.
     func requestOAuthURL(for provider: OAuthProvider) async throws -> OAuthAuthURL {
         guard settings.isConfigured else { throw PoolClientError.notConfigured }
-        var components = URLComponents(
-            url: try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/oauth/auth-url"),
-            resolvingAgainstBaseURL: false
-        )
-        components?.queryItems = [URLQueryItem(name: "provider", value: provider.authProvider)]
-        guard let url = components?.url else {
-            throw PoolClientError.invalidResponse("invalid auth-url URL")
-        }
+        let url = try managementURL(path: "/v8/management/oauth/auth-url", parameter: "provider", value: provider.authProvider)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         applyManagementHeaders(to: &request)
@@ -1302,14 +1380,7 @@ public extension CLIProxyAPIClient {
 
     /// Polls `/v8/management/oauth/status` for one tick.
     func pollOAuthStatus(state: String) async throws -> OAuthStatus {
-        var components = URLComponents(
-            url: try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/oauth/status"),
-            resolvingAgainstBaseURL: false
-        )
-        components?.queryItems = [URLQueryItem(name: "state", value: state)]
-        guard let url = components?.url else {
-            throw PoolClientError.invalidResponse("invalid get-auth-status URL")
-        }
+        let url = try managementURL(path: "/v8/management/oauth/status", parameter: "state", value: state)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "GET"
         applyManagementHeaders(to: &request)
@@ -1327,38 +1398,78 @@ public extension CLIProxyAPIClient {
 
     func cancelOAuthSession(state: String) async throws {
         guard !state.isEmpty else { return }
-        var components = URLComponents(
-            url: try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/oauth/session"),
-            resolvingAgainstBaseURL: false
-        )
-        components?.queryItems = [URLQueryItem(name: "state", value: state)]
-        guard let url = components?.url else { throw PoolClientError.invalidResponse("invalid OAuth session URL") }
+        let url = try managementURL(path: "/v8/management/oauth/session", parameter: "state", value: state)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "DELETE"
         applyManagementHeaders(to: &request)
         _ = try await data(for: request)
     }
 
-    /// Returns the configured API key list (`GET /v0/management/api-keys`).
+    private static let apiKeysPath = "/v8/management/config/access/api-keys"
+
     func fetchAPIKeys() async throws -> [String] {
-        guard settings.isConfigured else { throw PoolClientError.notConfigured }
-        let url = try Self.managementURL(baseURL: settings.baseURL, path: "/v0/management/api-keys")
-        var request = URLRequest(url: url, timeoutInterval: timeout)
-        request.httpMethod = "GET"
-        applyManagementHeaders(to: &request)
-        let data = try await data(for: request)
-        let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let raw = firstArray(object?["api-keys"], object?["api_keys"], object?["apiKeys"]) ?? []
-        return raw.compactMap { firstString($0) }
+        try await apiKeyList().keys
     }
 
-    /// Appends an API key. The server's PATCH appends `new` when `old` is not found, so sending
-    /// `old == new == key` adds the key (and is a no-op if it already exists).
     func addAPIKey(_ key: String) async throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw PoolClientError.invalidResponse("API key cannot be empty")
+        guard !trimmed.isEmpty else { throw PoolClientError.invalidResponse("API 密钥不能为空") }
+        try await setAPIKey(trimmed, present: true)
+    }
+
+    func deleteAPIKey(_ key: String) async throws {
+        try await setAPIKey(key, present: false)
+    }
+
+    private func readConfig(_ path: String) async throws -> (Data, HTTPURLResponse) {
+        guard settings.isConfigured else { throw PoolClientError.notConfigured }
+        let url = try Self.managementURL(baseURL: settings.baseURL, path: path)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        applyManagementHeaders(to: &request)
+        return try await response(for: request)
+    }
+
+    private func apiKeyList() async throws -> (keys: [String], etag: String?) {
+        do {
+            let (data, response) = try await readConfig(Self.apiKeysPath)
+            let keys = try JSONDecoder().decode([String]?.self, from: data) ?? []
+            return (keys, response.value(forHTTPHeaderField: "ETag"))
+        } catch PoolClientError.httpStatus(404, _) {
+            // An omitted key list has no ETag. Read the parent document to create it safely.
+            struct Config: Decodable {
+                struct Access: Decodable {
+                    let keys: [String]?
+                    enum CodingKeys: String, CodingKey { case keys = "api-keys" }
+                }
+                let access: Access?
+            }
+            let (data, response) = try await readConfig("/v8/management/config")
+            let keys = try JSONDecoder().decode(Config.self, from: data).access?.keys ?? []
+            return (keys, response.value(forHTTPHeaderField: "ETag"))
         }
+    }
+
+    private func setAPIKey(_ key: String, present: Bool) async throws {
+        let (keys, etag) = try await apiKeyList()
+        guard keys.contains(key) != present else { return }
+        // Early v8 releases have no conditional writes. Keep their atomic single-key operations.
+        guard let etag, !etag.isEmpty else {
+            if present { try await appendLegacyAPIKey(key) }
+            else { try await removeLegacyAPIKey(key) }
+            return
+        }
+        let updated = present ? keys + [key] : keys.filter { $0 != key }
+        let url = try Self.managementURL(baseURL: settings.baseURL, path: Self.apiKeysPath)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        applyManagementHeaders(to: &request)
+        request.httpMethod = "PUT"
+        request.setValue(etag, forHTTPHeaderField: "If-Match")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(updated)
+        _ = try await data(for: request)
+    }
+
+    private func appendLegacyAPIKey(_ trimmed: String) async throws {
         let url = try Self.managementURL(baseURL: settings.baseURL, path: "/v0/management/api-keys")
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "PATCH"
@@ -1368,16 +1479,8 @@ public extension CLIProxyAPIClient {
         _ = try await data(for: request)
     }
 
-    /// Deletes an API key by exact value (`DELETE /v0/management/api-keys?value=…`).
-    func deleteAPIKey(_ key: String) async throws {
-        var components = URLComponents(
-            url: try Self.managementURL(baseURL: settings.baseURL, path: "/v0/management/api-keys"),
-            resolvingAgainstBaseURL: false
-        )
-        components?.queryItems = [URLQueryItem(name: "value", value: key)]
-        guard let url = components?.url else {
-            throw PoolClientError.invalidResponse("invalid api-keys URL")
-        }
+    private func removeLegacyAPIKey(_ key: String) async throws {
+        let url = try managementURL(path: "/v0/management/api-keys", parameter: "value", value: key)
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "DELETE"
         applyManagementHeaders(to: &request)

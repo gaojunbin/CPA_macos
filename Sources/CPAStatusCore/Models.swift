@@ -28,6 +28,8 @@ public struct AuthFilesResponse: Decodable, Sendable {
 public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
     public let id: String
     public let authIndex: String
+    let hasQuotaPlugin: Bool
+    let runtimeOnly: Bool
     public let name: String
     public let provider: String
     public let type: String
@@ -92,6 +94,19 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         providerKey == "meta"
     }
 
+    public var isDisabled: Bool {
+        disabled || status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "disabled"
+    }
+
+    public var supportsLiveQuota: Bool {
+        let provider = ProviderCatalog.info(for: normalizedProvider)
+        switch provider.key {
+        case "copilot": return !runtimeOnly && !hasQuotaPlugin
+        case "kimi", "kimi-ai", "meta": return !runtimeOnly
+        default: return provider.supportsUsage
+        }
+    }
+
     /// Memberwise init for entries synthesized locally (e.g. config-based channels)
     /// rather than decoded from the management auth-files list.
     public init(
@@ -118,6 +133,8 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
     ) {
         self.id = id
         self.authIndex = authIndex
+        self.hasQuotaPlugin = false
+        self.runtimeOnly = false
         self.name = name
         self.provider = provider
         self.type = type
@@ -142,8 +159,18 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         case id
         case authIndex = "auth_index"
         case authIndexCamel = "authIndex"
+        case authIndexKebab = "auth-index"
         case name
         case provider
+        case quotaPluginID = "quota_plugin_id"
+        case runtimeOnly = "runtime_only"
+        case runtimeOnlyCamel = "runtimeOnly"
+        case oauthProvider = "oauth_provider"
+        case rateLimitTier = "rate_limit_tier"
+        case requiresSignIn = "requires_sign_in"
+        case quotaBlocked = "quota_blocked"
+        case recoveryStage = "recovery_stage"
+        case nextAction = "next_action"
         case type
         case label
         case email
@@ -179,11 +206,16 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         self.id = decodedID ?? fallbackName
         self.authIndex = firstNonEmpty(
             container.lossyString(forKey: .authIndex),
-            container.lossyString(forKey: .authIndexCamel)
+            container.lossyString(forKey: .authIndexCamel),
+            container.lossyString(forKey: .authIndexKebab)
         ) ?? ""
         self.name = fallbackName
-        self.provider = container.lossyString(forKey: .provider) ?? ""
         self.type = container.lossyString(forKey: .type) ?? ""
+        let sourceProvider = container.lossyString(forKey: .provider) ?? type
+        self.hasQuotaPlugin = container.lossyString(forKey: .quotaPluginID)?.isEmpty == false
+        self.runtimeOnly = container.lossyBool(forKey: .runtimeOnly) ?? container.lossyBool(forKey: .runtimeOnlyCamel) ?? false
+        let portal = container.lossyString(forKey: .oauthProvider)
+        self.provider = sourceProvider == "kimi" && portal == "kimi-ai" ? "kimi-ai" : sourceProvider
         self.label = container.lossyString(forKey: .label)
         self.email = container.lossyString(forKey: .email)
         self.account = container.lossyString(forKey: .account)
@@ -195,7 +227,8 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         self.planType = firstNonEmpty(
             token?.planType,
             container.lossyString(forKey: .planType),
-            container.lossyString(forKey: .plan)
+            container.lossyString(forKey: .plan),
+            UsageParser.claudeMaxTier(container.lossyString(forKey: .rateLimitTier))
         )
         self.projectID = firstNonEmpty(
             container.lossyString(forKey: .projectID),
@@ -210,9 +243,17 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         )
         self.note = container.lossyString(forKey: .note)
         self.status = container.lossyString(forKey: .status)
-        self.statusMessage = container.lossyString(forKey: .statusMessage)
+        let stage = container.lossyString(forKey: .recoveryStage)
+        let requiresLogin = container.lossyBool(forKey: .requiresSignIn) == true ||
+            container.lossyString(forKey: .nextAction) == "sign_in" || stage == "sign_in_required"
+        let quotaBlocked = container.lossyBool(forKey: .quotaBlocked) == true || stage == "quota_blocked"
+        self.statusMessage = firstNonEmpty(
+            container.lossyString(forKey: .statusMessage),
+            requiresLogin ? "需要在当前服务重新登录" : nil,
+            quotaBlocked ? "服务端额度受限" : nil
+        )
         self.disabled = container.lossyBool(forKey: .disabled) ?? false
-        self.unavailable = container.lossyBool(forKey: .unavailable) ?? false
+        self.unavailable = container.lossyBool(forKey: .unavailable) == true || requiresLogin || quotaBlocked
     }
 }
 
@@ -326,7 +367,7 @@ public struct AccountQuota: Identifiable, Equatable, Sendable {
     }
 
     public var isDisabled: Bool {
-        auth.disabled || (auth.status?.lowercased() == "disabled")
+        auth.isDisabled
     }
 
     public var isUnavailable: Bool {
@@ -343,6 +384,15 @@ public struct AccountQuota: Identifiable, Equatable, Sendable {
 
     public var weeklyRemainingPercent: Double? {
         usage?.weekly?.remainingPercent
+    }
+
+    /// Prefer the primary quota, then the next period with a reported percentage.
+    public var overviewWindow: QuotaWindow? {
+        guard !isDisabled else { return nil }
+        return quotaWindows.first { window in
+            guard let remaining = window.remainingPercent else { return false }
+            return (0...100).contains(remaining)
+        }
     }
 
     public var lowestRemainingPercent: Double? {
@@ -1073,6 +1123,8 @@ public enum ProviderCatalog {
         "devin": ProviderInfo(key: "devin", displayName: "Devin", symbolName: "d.circle.fill", accentName: "blue", priority: 9, supportsUsage: true),
         "meta": ProviderInfo(key: "meta", displayName: "Meta", symbolName: "infinity", accentName: "blue", priority: 10, supportsUsage: true),
         "kimi-ai": ProviderInfo(key: "kimi-ai", displayName: "Kimi.ai", symbolName: "k.circle", accentName: "pink", priority: 11, supportsUsage: true),
+        "copilot": ProviderInfo(key: "copilot", displayName: "GitHub Copilot", symbolName: "chevron.left.forwardslash.chevron.right", accentName: "purple", priority: 12, supportsUsage: true),
+        "google-ultra": ProviderInfo(key: "google-ultra", displayName: "Google AI Ultra", symbolName: "sparkles", accentName: "blue", priority: 13, supportsUsage: true),
         "xai-api-key": ProviderInfo(key: "xai-api-key", displayName: "Grok API Key", symbolName: "key.fill", accentName: "gray", priority: 46, supportsUsage: false),
         "meta-api-key": ProviderInfo(key: "meta-api-key", displayName: "Meta API Key", symbolName: "key.fill", accentName: "blue", priority: 45, supportsUsage: false),
         // Config-based API-key channels (config.yaml sections, not OAuth accounts).
@@ -1156,6 +1208,38 @@ public struct PoolSnapshot: Equatable, Sendable {
 
     public var accounts: [AccountQuota] {
         providers.flatMap(\.accounts)
+    }
+
+    /// A single-account refresh should not advance the sync time of the entire service.
+    public func replacing(_ account: AccountQuota) -> PoolSnapshot {
+        let updated = providers.map { pool in
+            guard pool.id == account.auth.providerKey else { return pool }
+            let accounts = pool.accounts.map { existing in
+                guard existing.auth == account.auth else { return existing }
+                if let current = existing.usage, let incoming = account.usage,
+                   current.observation == .live, incoming.observation == .live,
+                   current.fetchedAt > incoming.fetchedAt {
+                    return existing
+                }
+                // The credentials list owns request counts and model state. A quota request
+                // can finish after that list has been refreshed in another window.
+                return AccountQuota(
+                    auth: existing.auth, usage: account.usage, errorMessage: account.errorMessage,
+                    detail: existing.detail ?? account.detail, configModels: existing.configModels
+                )
+            }
+            return ProviderPool(provider: pool.provider, accounts: accounts, fetchedAt: pool.summary.fetchedAt)
+        }
+        return PoolSnapshot(providers: updated, fetchedAt: fetchedAt)
+    }
+
+    /// Preserve live detail refreshes that finished while a large pool was loading.
+    public func mergingDetailRefreshes(from displayed: PoolSnapshot?, since start: Date) -> PoolSnapshot {
+        guard let displayed else { return self }
+        return displayed.accounts.reduce(self) { result, account in
+            guard let usage = account.usage, usage.observation == .live, usage.fetchedAt >= start else { return result }
+            return result.replacing(account)
+        }
     }
 }
 

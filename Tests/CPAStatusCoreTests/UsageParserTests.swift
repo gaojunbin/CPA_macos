@@ -2,6 +2,14 @@ import XCTest
 @testable import CPAStatusCore
 
 final class UsageParserTests: XCTestCase {
+    private func localResetTime(_ timestamp: String) throws -> String {
+        let date = try XCTUnwrap(ISO8601DateFormatter().date(from: timestamp))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
     func testParsesWhamPrimaryAndWeeklyWindows() throws {
         let body = """
         {
@@ -129,7 +137,7 @@ final class UsageParserTests: XCTestCase {
         ])
         XCTAssertEqual(snapshot.additionalWindows.compactMap(\.displayValue), Array(repeating: "100%", count: 6))
         XCTAssertEqual(snapshot.additionalWindows.first?.remainingPercent, 100)
-        XCTAssertEqual(snapshot.additionalWindows.last?.detailText, "05-28 01:09")
+        XCTAssertEqual(snapshot.additionalWindows.last?.detailText, try localResetTime("2026-05-27T17:09:00Z"))
     }
 
     func testParsesAntigravityRetrieveUserQuotaSummaryAtRoot() throws {
@@ -251,7 +259,7 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(snapshot.planType, "专业版")
         XCTAssertEqual(snapshot.additionalWindows.map(\.label), ["5 小时限额", "7 天 Opus", "额外用量"])
         XCTAssertEqual(snapshot.additionalWindows.first?.remainingPercent, 75)
-        XCTAssertEqual(snapshot.additionalWindows.first?.detailText, "05-28 01:31")
+        XCTAssertEqual(snapshot.additionalWindows.first?.detailText, try localResetTime("2026-05-27T17:31:04Z"))
         XCTAssertEqual(snapshot.additionalWindows.last?.displayValue, "已启用")
         XCTAssertEqual(snapshot.additionalWindows.last?.amountText, "已花费 $1.23 / 限额 $10.00")
     }
@@ -294,7 +302,7 @@ final class UsageParserTests: XCTestCase {
         let fable = snapshot.additionalWindows[1]
         XCTAssertEqual(fable.label, "7 天 Fable 5")
         XCTAssertEqual(fable.remainingPercent, 70)
-        XCTAssertEqual(fable.detailText, "05-30 01:31")
+        XCTAssertEqual(fable.detailText, try localResetTime("2026-05-29T17:31:04Z"))
         let balance = snapshot.additionalWindows[2]
         XCTAssertEqual(balance.label, "workspace_spend")
         XCTAssertEqual(balance.displayValue, "剩余 $37.50")
@@ -414,7 +422,7 @@ final class UsageParserTests: XCTestCase {
         XCTAssertEqual(snapshot.additionalWindows.first?.amountText, "封顶 $50.00")
         XCTAssertEqual(snapshot.additionalWindows.last?.remainingPercent, 75)
         XCTAssertEqual(snapshot.additionalWindows.last?.amountText, "$25.00 / $100.00")
-        XCTAssertEqual(snapshot.additionalWindows.last?.detailText, "05-28 01:31")
+        XCTAssertEqual(snapshot.additionalWindows.last?.detailText, try localResetTime("2026-05-27T17:31:04Z"))
     }
 
     func testParsesWrappedXAIWeeklyMonthlyAndProductUsage() throws {

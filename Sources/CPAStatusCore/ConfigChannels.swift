@@ -25,7 +25,9 @@ public enum APIKeyChannelKind: String, CaseIterable, Sendable {
         }
     }
 
-    public var managementPath: String { "/v0/management/\(rawValue)" }
+    public var managementPath: String {
+        "/v8/management/config/api-keys/" + rawValue.dropLast("-api-key".count)
+    }
 
     /// Channel key for `/v8/management/routing/model-definitions/:channel`, used when an
     /// entry has no per-key `models` override (the server then serves the channel's
@@ -57,6 +59,7 @@ public struct APIKeyChannelEntry: Equatable, Sendable {
     public let prefix: String?
     /// Masked form of the entry's api-key (never the full secret).
     public let maskedKey: String?
+    public let authIndex: String?
     /// Optional per-entry base-url override.
     public let baseURL: String?
     /// Optional routing priority; higher values are selected first by the proxy.
@@ -69,6 +72,7 @@ public struct APIKeyChannelEntry: Equatable, Sendable {
         excludedPatterns: [String],
         prefix: String?,
         maskedKey: String? = nil,
+        authIndex: String? = nil,
         baseURL: String? = nil,
         overrideRoutes: [ModelRouteDefinition] = [],
         overrideModels: [CPAModelDefinition] = [],
@@ -81,6 +85,7 @@ public struct APIKeyChannelEntry: Equatable, Sendable {
         self.excludedPatterns = excludedPatterns
         self.prefix = prefix
         self.maskedKey = maskedKey
+        self.authIndex = authIndex
         self.baseURL = baseURL
         self.priority = priority
         self.proxyURL = proxyURL
@@ -96,17 +101,30 @@ public struct ConfigChannelAccount: Equatable, Sendable {
     /// Complete mapping list for routing display. This is deliberately not
     /// deduplicated by alias, unlike the public `models` list.
     public let routes: [ModelRouteDefinition]
+    public let excludedPatterns: [String]
 
     public init(
         auth: AuthFile,
         models: [CPAModelDefinition],
         baseURL: String?,
-        routes: [ModelRouteDefinition] = []
+        routes: [ModelRouteDefinition] = [],
+        excludedPatterns: [String] = []
     ) {
         self.auth = auth
         self.models = models
         self.baseURL = baseURL
         self.routes = routes
+        self.excludedPatterns = excludedPatterns
+    }
+
+    func advertisedModels(forceModelPrefix: Bool) -> [CPAModelDefinition] {
+        guard forceModelPrefix, auth.prefix?.isEmpty == false else { return models }
+        // A configured alias may already start with the prefix. Match the published
+        // route IDs exactly instead of treating such aliases as generated variants.
+        let published = Set(routes.flatMap {
+            ModelRoutingResolver.expand($0, forceModelPrefix: true).map(\.publicModelID)
+        })
+        return models.filter { published.contains($0.id) }
     }
 }
 
@@ -122,7 +140,7 @@ public struct ConfigChannelFetch: Equatable, Sendable {
     }
 }
 
-/// One global OAuth model alias from `/v0/management/oauth-model-alias`.
+/// One global OAuth model alias from `/v8/management/config/oauth/model-alias`.
 /// Entries are kept in server order and are never deduplicated by alias.
 public struct OAuthModelAliasEntry: Identifiable, Equatable, Sendable {
     public let provider: String
@@ -342,7 +360,7 @@ public func isConfigChannelKey(_ providerKey: String) -> Bool {
 public func maskedSecret(_ value: String) -> String {
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.count <= 4 {
-        return trimmed
+        return "••••"
     }
     if trimmed.count <= 12 {
         return String(trimmed.prefix(2)) + "••••" + String(trimmed.suffix(2))
@@ -354,9 +372,21 @@ public func maskedSecret(_ value: String) -> String {
 /// `AuthModelsResult` shape the account queries produce, so the existing
 /// `ModelPoolAggregator` handles config channels for free.
 public enum ConfigChannelSynthesizer {
+    /// A null key field inherits its group value. An explicit empty array clears it.
+    private static func expandGroups(_ raw: [Any]) -> [[String: Any]] {
+        raw.compactMap { $0 as? [String: Any] }.flatMap { group -> [[String: Any]] in
+            guard let keys = group["keys"] as? [[String: Any]] else { return [group] }
+            var defaults = group
+            defaults.removeValue(forKey: "keys")
+            return keys.map { key in
+                defaults.merging(key.filter { !($0.value is NSNull) }) { _, value in value }
+            }
+        }
+    }
+
     // MARK: openai-compatibility
 
-    /// Parses `GET /v0/management/openai-compatibility` and returns one account per
+    /// Parses `GET /v8/management/config/api-keys/openai-compatibility` and returns one account per
     /// api-key entry (or one for keyless channels). Disabled channels are skipped.
     public static func compatAccounts(root: [String: Any]) -> [ConfigChannelAccount] {
         let entries = firstArray(root["openai-compatibility"], root["openai_compatibility"]) ?? []
@@ -386,19 +416,21 @@ public enum ConfigChannelSynthesizer {
                 }
             )
 
-            let keyEntries = firstArray(dict["api-key-entries"], dict["apiKeyEntries"]) ?? []
-            let credentials: [(maskedKey: String?, proxyURL: String?)] = keyEntries.isEmpty
-                ? [(nil, nil)]
+            let keyEntries = firstArray(dict["keys"], dict["api-key-entries"], dict["apiKeyEntries"]) ?? []
+            let credentials: [(maskedKey: String?, proxyURL: String?, authIndex: String?)] = keyEntries.isEmpty
+                ? [(nil, nil, firstString(dict["auth_index"], dict["authIndex"], dict["auth-index"]))]
                 : keyEntries.map { entry in
-                    guard let entryDict = entry as? [String: Any] else { return (nil, nil) }
+                    guard let entryDict = entry as? [String: Any] else { return (nil, nil, nil) }
                     return (
                         firstString(entryDict["api-key"], entryDict["apiKey"]).map(maskedSecret),
-                        firstString(entryDict["proxy-url"], entryDict["proxyURL"], entryDict["proxyUrl"])
+                        firstString(entryDict["proxy-url"], entryDict["proxyURL"], entryDict["proxyUrl"]),
+                        firstString(entryDict["auth_index"], entryDict["authIndex"], entryDict["auth-index"])
                     )
                 }
             for (keyIndex, credential) in credentials.enumerated() {
                 let auth = AuthFile(
                     id: "\(providerKey)#\(index)-\(keyIndex)",
+                    authIndex: credential.authIndex ?? "",
                     name: name,
                     provider: providerKey,
                     type: providerKey,
@@ -440,8 +472,7 @@ public enum ConfigChannelSynthesizer {
     /// Parses one api-key section payload (`{"<section>": [...]}`)
     public static func apiKeyEntries(kind: APIKeyChannelKind, root: [String: Any]) -> [APIKeyChannelEntry] {
         let rawEntries = firstArray(root[kind.rawValue]) ?? []
-        return rawEntries.compactMap { raw in
-            guard let dict = raw as? [String: Any] else { return nil }
+        return expandGroups(rawEntries).map { dict in
             let excluded = (firstArray(dict["excluded-models"], dict["excludedModels"]) ?? [])
                 .compactMap { firstString($0) }
             let prefix = firstString(dict["prefix"])
@@ -455,6 +486,7 @@ public enum ConfigChannelSynthesizer {
                 excludedPatterns: excluded,
                 prefix: prefix,
                 maskedKey: firstString(dict["api-key"], dict["apiKey"]).map(maskedSecret),
+                authIndex: firstString(dict["auth_index"], dict["authIndex"], dict["auth-index"]),
                 baseURL: firstString(dict["base-url"], dict["baseURL"], dict["baseUrl"]),
                 overrideRoutes: routes,
                 overrideModels: ConfiguredModelMetadata.definitions(
@@ -506,6 +538,7 @@ public enum ConfigChannelSynthesizer {
             })
             let auth = AuthFile(
                 id: "\(kind.rawValue)#\(index)",
+                authIndex: entry.authIndex ?? "",
                 name: kind.rawValue,
                 provider: kind.rawValue,
                 type: kind.rawValue,
@@ -514,7 +547,10 @@ public enum ConfigChannelSynthesizer {
                 priority: entry.priority,
                 proxyURL: entry.proxyURL
             )
-            return ConfigChannelAccount(auth: auth, models: models, baseURL: entry.baseURL, routes: routes)
+            return ConfigChannelAccount(
+                auth: auth, models: models, baseURL: entry.baseURL,
+                routes: routes, excludedPatterns: entry.excludedPatterns
+            )
         }
     }
 

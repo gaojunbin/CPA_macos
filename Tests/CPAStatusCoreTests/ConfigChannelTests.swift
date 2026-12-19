@@ -59,7 +59,7 @@ final class ConfigChannelTests: XCTestCase {
         {"openai-compatibility": [
           {"name": "off-channel", "disabled": true,
            "models": [{"name": "x", "alias": "y"}]},
-          {"name": "keyless", "prefix": "team",
+          {"name": "keyless", "prefix": "team", "auth_index": "gateway", "keys": [],
            "models": [{"name": "m1"}]}
         ]}
         """)
@@ -67,6 +67,7 @@ final class ConfigChannelTests: XCTestCase {
         let results = ConfigChannelSynthesizer.compatResults(root: root)
         XCTAssertEqual(results.count, 1)   // disabled skipped; keyless still yields one entry
         XCTAssertEqual(results.first?.auth.provider, "openai-compatible-keyless")
+        XCTAssertEqual(results.first?.auth.authIndex, "gateway")
         // With a prefix the server registers both the plain and prefixed ids.
         XCTAssertEqual(results.first?.models?.map(\.id), ["m1", "team/m1"])
 
@@ -163,7 +164,7 @@ final class ConfigChannelTests: XCTestCase {
     }
 
     func testInteractionsAPIKeyReusesGeminiDefinitions() throws {
-        XCTAssertEqual(APIKeyChannelKind.interactions.managementPath, "/v0/management/interactions-api-key")
+        XCTAssertEqual(APIKeyChannelKind.interactions.managementPath, "/v8/management/config/api-keys/interactions")
         XCTAssertEqual(APIKeyChannelKind.interactions.definitionsChannel, "gemini")
 
         let root = try json("""
@@ -209,7 +210,7 @@ final class ConfigChannelTests: XCTestCase {
         // Labels are masked keys, never the full secret.
         XCTAssertEqual(accounts[0].auth.displayName, "sk-ope••••••7890")
         XCTAssertFalse(accounts[0].auth.displayName.contains("sk-opencode-1234567890"))
-        XCTAssertEqual(accounts[1].auth.displayName, "sk-2")
+        XCTAssertEqual(accounts[1].auth.displayName, "••••")
         XCTAssertEqual(accounts[0].models.map(\.id), ["a"])
     }
 

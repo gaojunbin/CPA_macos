@@ -2,6 +2,60 @@ import XCTest
 @testable import CPAStatusCore
 
 final class DashboardMetricsTests: XCTestCase {
+    func testOverviewShowsTheFirstReportedPeriodIncludingZero() {
+        let primary = window(id: "rolling", label: "5h", remaining: 85)
+        let exhausted = window(id: "weekly", label: "7d", remaining: 0, usable: false)
+        let both = account(id: "one", provider: "codex", primary: primary, weekly: exhausted)
+        XCTAssertEqual(both.overviewWindow, primary)
+        XCTAssertEqual(account(id: "two", provider: "codex", weekly: exhausted).overviewWindow, exhausted)
+        XCTAssertEqual(account(id: "three", provider: "claude", additional: [primary]).overviewWindow, primary)
+        XCTAssertNil(account(id: "four", provider: "claude", primary: primary, disabled: true).overviewWindow)
+        XCTAssertNil(account(id: "five", provider: "codex-api-key").overviewWindow)
+        XCTAssertNil(account(id: "six", provider: "codex", error: "offline").overviewWindow)
+    }
+
+    func testDetailRefreshUpdatesOnlyMatchingCredentialAndPreservesPoolTimestamp() {
+        let date = Date(timeIntervalSince1970: 1000)
+        let codex = account(id: "work", provider: "codex", error: "offline")
+        let claude = account(id: "work", provider: "claude")
+        let pool = PoolSnapshot(providers: [
+            ProviderPool(provider: ProviderCatalog.info(for: "codex"), accounts: [codex], fetchedAt: date),
+            ProviderPool(provider: ProviderCatalog.info(for: "claude"), accounts: [claude], fetchedAt: date)
+        ], fetchedAt: date)
+        let refreshed = account(
+            id: "work", provider: "codex", primary: window(id: "rolling", label: "5h", remaining: 42)
+        )
+        let updated = pool.replacing(refreshed)
+        XCTAssertEqual(pool.healthRatio.healthy, 1)
+        XCTAssertEqual(updated.healthRatio.healthy, 2)
+        XCTAssertEqual(updated.accounts, [refreshed, claude])
+        XCTAssertEqual(updated.fetchedAt, date)
+        XCTAssertEqual(updated.providers.first?.summary.fetchedAt, date)
+        XCTAssertEqual(updated.replacing(account(id: "deleted", provider: "codex")), updated)
+    }
+
+    func testOverlappingRefreshesKeepLatestQuotaAndLatestCredentialStatistics() {
+        let auth = AuthFile(id: "work", authIndex: "1", name: "work.json", provider: "codex")
+        let start = Date(timeIntervalSince1970: 1000)
+        func snapshot(offset: TimeInterval, remaining: Double, success: Int) -> PoolSnapshot {
+            let usage = UsageSnapshot(
+                planType: nil, primary: window(id: "rolling", label: "5h", remaining: remaining),
+                weekly: nil, rawStatus: nil, fetchedAt: start.addingTimeInterval(offset)
+            )
+            let account = AccountQuota(
+                auth: auth, usage: usage, errorMessage: nil, detail: AccountDetail(dict: ["success": success])
+            )
+            return PoolSnapshot(providers: [ProviderPool(provider: ProviderCatalog.info(for: "codex"), accounts: [account])])
+        }
+        let batch = snapshot(offset: 1, remaining: 90, success: 100)
+        let manual = snapshot(offset: 2, remaining: 80, success: 99)
+        let merged = batch.mergingDetailRefreshes(from: manual, since: start)
+        XCTAssertEqual(merged.accounts.first?.primaryRemainingPercent, 80)
+        XCTAssertEqual(merged.accounts.first?.detail?.success, 100)
+        XCTAssertEqual(manual.mergingDetailRefreshes(from: batch, since: start), manual)
+        XCTAssertEqual(batch.mergingDetailRefreshes(from: manual, since: start.addingTimeInterval(3)), batch)
+    }
+
     func testHealthRatiosOnlyReflectConnectionHealth() {
         let healthyButEmpty = account(
             id: "healthy-empty",

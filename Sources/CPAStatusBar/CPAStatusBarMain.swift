@@ -1,5 +1,6 @@
 import AppKit
 import CPAStatusCore
+import SwiftUI
 
 private var appDelegateRef: AppDelegate?
 
@@ -16,14 +17,15 @@ enum CPAStatusBarMain {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = ServiceProfileStore.shared
     private var profiles: [ServiceProfile] = []
     private var selectedID: UUID?
     private var snapshotCache: [UUID: PoolSnapshot] = [:]
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
-    private let controller = PopoverViewController()
+    private let controller = PanelViewController()
+    private var accountWindow: AccountWindow?
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = 0
     private var timer: Timer?
@@ -50,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.render()
         controller.updates = updates
         updates.canRestart = { [weak self] in
-            guard let self, !self.popover.isShown else { return false }
+            guard let self, !self.popover.isShown, self.accountWindow == nil else { return false }
             switch self.controller.state.screen {
             case .serviceEditor, .addAccount, .apiKeys: return false
             default: return true
@@ -105,6 +107,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = NSSize(width: 420, height: 620)
         popover.contentViewController = controller
 
+        controller.onResize = { [weak self] size in
+            if self?.popover.contentSize != size { self?.popover.contentSize = size }
+        }
+        controller.onOpenAccounts = { [weak self] provider, account in
+            self?.showAccounts(provider: provider, account: account)
+        }
         controller.onRefresh = { [weak self] in
             self?.refresh()
         }
@@ -146,16 +154,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         showPopover(screen: isConfigured ? .dashboard : .services, refreshWhenVisible: isConfigured)
     }
 
-    private func showPopover(screen: PopoverScreen, refreshWhenVisible: Bool) {
+    private func showPopover(screen: PanelScreen, refreshWhenVisible: Bool) {
         controller.state.screen = screen
         syncControllerState()
         controller.render()
         guard let button = statusItem.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
-        if refreshWhenVisible {
+        if refreshWhenVisible && refreshTask == nil {
             refresh()
         }
+    }
+
+    private func showAccounts(provider: String?, account: AccountQuota?) {
+        guard let profile = selectedProfile, let snapshot = controller.state.snapshot else { return }
+        popover.performClose(nil)
+        if accountWindow == nil {
+            let connection = controller.state.settings
+            let window = AccountWindow(snapshot: snapshot, serviceName: profile.name, settings: connection) { [weak self] refreshed in
+                guard let self, self.selectedID == profile.id, self.controller.state.settings == connection,
+                      let current = self.controller.state.snapshot else { return }
+                let updated = current.replacing(refreshed)
+                self.snapshotCache[profile.id] = updated
+                self.controller.state.snapshot = updated
+                self.accountWindow?.update(updated)
+                if self.controller.state.screen == .dashboard { self.controller.render() }
+                self.updateStatusTitle()
+            }
+            window.delegate = self
+            accountWindow = window
+        }
+        accountWindow?.present(provider: provider, account: account)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let window = notification.object as? AccountWindow, window === accountWindow {
+            accountWindow = nil
+        }
+    }
+
+    private func invalidateCurrentService() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshGeneration += 1
+        controller.state.isLoading = false
+        accountWindow?.close()
     }
 
     private func showServices() {
@@ -170,13 +213,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard id != selectedID, profiles.contains(where: { $0.id == id }) else {
             return
         }
+        invalidateCurrentService()
         selectedID = id
         store.setSelectedID(id)
         syncControllerState()
         // Show the newly selected service's cached snapshot instantly, then refresh.
         controller.state.snapshot = snapshotCache[id]
         controller.state.errorMessage = nil
-        controller.state.detailAccount = nil
         controller.state.screen = .dashboard
         controller.render()
         updateStatusTitle()
@@ -240,10 +283,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncControllerState()
         controller.state.errorMessage = nil
         controller.state.editingProfile = nil
+        snapshotCache[savedID] = nil
         restartTimer()
         updateStatusTitle()
         if savedID == selectedID {
-            controller.state.snapshot = snapshotCache[savedID]
+            invalidateCurrentService()
+            controller.state.snapshot = nil
             controller.state.screen = .dashboard
             controller.render()
             refresh()
@@ -263,6 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         profiles.remove(at: index)
         store.saveProfiles(profiles)
         if wasSelected {
+            invalidateCurrentService()
             selectedID = profiles.first?.id
             store.setSelectedID(selectedID)
         }
@@ -296,7 +342,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard isConfigured else { return }
         timer = Timer.scheduledTimer(withTimeInterval: settings.refreshIntervalSeconds, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.refresh()
+                guard let self, self.refreshTask == nil else { return }
+                self.refresh()
             }
         }
     }
@@ -321,13 +368,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateStatusTitle()
 
         let client = CLIProxyAPIClient(settings: snapshotSettings)
+        let startedAt = Date()
         refreshTask = Task {
             do {
-                let snapshot = try await client.fetchPoolSnapshot()
+                let fetched = try await client.fetchPoolSnapshot()
                 await MainActor.run {
                     guard generation == self.refreshGeneration else { return }
+                    let snapshot = fetched.mergingDetailRefreshes(from: self.controller.state.snapshot, since: startedAt)
                     if let targetID { self.snapshotCache[targetID] = snapshot }
                     self.controller.state.snapshot = snapshot
+                    self.accountWindow?.update(snapshot)
                     self.controller.state.errorMessage = nil
                     self.controller.state.isLoading = false
                     self.refreshTask = nil
@@ -413,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-enum PopoverScreen {
+enum PanelScreen {
     case dashboard
     case services
     case serviceEditor
@@ -452,13 +502,13 @@ struct ServiceDraft {
     var refreshIntervalSeconds: TimeInterval
 }
 
-struct PopoverState {
+struct PanelState {
     var settings = AppSettings()
     var profiles: [ServiceProfile] = []
     var selectedID: UUID?
     var editingProfile: ServiceProfile?
     var snapshot: PoolSnapshot?
-    var screen: PopoverScreen = .dashboard
+    var screen: PanelScreen = .dashboard
     var isLoading = false
     var errorMessage: String?
     var detailAccount: AccountQuota?
@@ -488,9 +538,15 @@ struct PopoverState {
 }
 
 @MainActor
-final class PopoverViewController: NSViewController {
-    var state = PopoverState()
+final class PanelViewController: NSViewController {
+    var state = PanelState()
     var onRefresh: (() -> Void)?
+    var onResize: ((NSSize) -> Void)?
+    var onOpenAccounts: ((String?, AccountQuota?) -> Void)?
+    var onAccountRefresh: ((AccountQuota) -> Void)?
+    private var detailTask: Task<Void, Never>?
+    private weak var detailScroll: NSScrollView?
+    private var overviewHost: NSHostingView<QuotaOverview>?
     var onOpenServices: (() -> Void)?
     var onCloseServices: (() -> Void)?
     var onSelectProfile: ((UUID) -> Void)?
@@ -518,6 +574,10 @@ final class PopoverViewController: NSViewController {
     override func loadView() {
         let frame = NSRect(x: 0, y: 0, width: popoverWidth, height: popoverHeight)
         let container = NSView(frame: frame)
+        if state.screen == .detail {
+            view = container
+            return
+        }
 
         let vibrancy = NSVisualEffectView(frame: frame)
         vibrancy.material = .popover
@@ -534,6 +594,8 @@ final class PopoverViewController: NSViewController {
     }
 
     func render() {
+        let previousOffset = detailScroll?.contentView.bounds.origin
+        if state.screen != .dashboard { overviewHost = nil }
         view.subviews
             .filter { !($0 is NSVisualEffectView) && !($0 is AmbientGlowView) }
             .forEach { $0.removeFromSuperview() }
@@ -553,6 +615,16 @@ final class PopoverViewController: NSViewController {
             root.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
 
+        if let onResize {
+            var height = popoverHeight
+            if state.screen == .dashboard {
+                height = state.snapshot.map(QuotaOverview.preferredHeight) ?? 278
+                if state.snapshot?.accounts.isEmpty == true { height = 278 }
+                if state.errorMessage != nil { height = min(popoverHeight, height + 96) }
+            }
+            onResize(NSSize(width: popoverWidth, height: height))
+        }
+
         switch state.screen {
         case .dashboard:
             renderDashboard(in: root)
@@ -562,6 +634,11 @@ final class PopoverViewController: NSViewController {
             renderServiceEditor(in: root)
         case .detail:
             renderDetail(in: root)
+            if let previousOffset, let detailScroll {
+                view.layoutSubtreeIfNeeded()
+                detailScroll.contentView.scroll(to: previousOffset)
+                detailScroll.reflectScrolledClipView(detailScroll.contentView)
+            }
         case .addAccount:
             renderAddAccount(in: root)
         case .apiKeys:
@@ -650,15 +727,23 @@ final class PopoverViewController: NSViewController {
             addFullWidth(messageView(text: error), to: root)
         }
 
-        if let snapshot = state.snapshot {
-            addFullWidth(overviewView(snapshot), to: root)
-            addFullWidth(providerSections(snapshot.providers), to: root)
+        if let snapshot = state.snapshot, !snapshot.accounts.isEmpty {
+            let overview = QuotaOverview(snapshot: snapshot) { [weak self] provider, account in
+                self?.onOpenAccounts?(provider, account)
+            }
+            // Retain the grid's scroll position when a background refresh finishes.
+            if let overviewHost {
+                overviewHost.rootView = overview
+                addFullWidth(overviewHost, to: root)
+            } else {
+                let host = NSHostingView(rootView: overview)
+                host.sizingOptions = []
+                overviewHost = host
+                addFullWidth(host, to: root)
+            }
         } else {
+            overviewHost = nil
             addFullWidth(emptyDashboardView(), to: root)
-            let spacer = NSView()
-            spacer.translatesAutoresizingMaskIntoConstraints = false
-            spacer.setContentHuggingPriority(.defaultLow, for: .vertical)
-            root.addArrangedSubview(spacer)
         }
     }
 
@@ -672,7 +757,7 @@ final class PopoverViewController: NSViewController {
         })
         header.addArrangedSubview(label("上游模型路由", font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor))
         header.addArrangedSubview(NSView())
-        let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "Refresh") { [weak self] in
+        let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "刷新路由") { [weak self] in
             self?.loadRoutingSnapshot()
         }
         refresh.isEnabled = !state.routingLoading
@@ -814,6 +899,7 @@ final class PopoverViewController: NSViewController {
     private func routingStrategyText(_ raw: String) -> String {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "fill-first": return "优先填充"
+        case "weighted-round-robin": return "加权轮询"
         case "round-robin": return "轮询"
         default: return raw.isEmpty ? "未知策略" : raw
         }
@@ -1349,16 +1435,11 @@ final class PopoverViewController: NSViewController {
         row.addArrangedSubview(titleStack)
         row.addArrangedSubview(NSView())
 
-        let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "Refresh") { [weak self] in
+        let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "刷新额度") { [weak self] in
             self?.onRefresh?()
         }
         refresh.isEnabled = !state.isLoading
         row.addArrangedSubview(refresh)
-
-        let routing = circularIconButton(symbol: "arrow.triangle.branch", tooltip: "上游模型路由") { [weak self] in
-            self?.openRouting()
-        }
-        row.addArrangedSubview(routing)
 
         weak var manageRef: NSButton?
         let manage = circularIconButton(symbol: "ellipsis.circle", tooltip: "管理") { [weak self] in
@@ -1472,6 +1553,8 @@ final class PopoverViewController: NSViewController {
         button.imagePosition = .imageRight
         button.contentTintColor = .labelColor
         button.toolTip = "切换服务"
+        button.cell?.lineBreakMode = .byTruncatingMiddle
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         button.onClick = { [weak self, weak button] in
             guard let self, let button else { return }
             self.showServiceMenu(from: button)
@@ -1496,78 +1579,6 @@ final class PopoverViewController: NSViewController {
         menu.popUp(positioning: nil, at: location, in: view)
     }
 
-    private func overviewView(_ snapshot: PoolSnapshot) -> NSView {
-        let card = cardView()
-        let column = NSStackView()
-        column.orientation = .vertical
-        column.alignment = .leading
-        column.spacing = 9
-        column.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(column)
-        NSLayoutConstraint.activate([
-            column.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            column.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            column.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
-            column.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12)
-        ])
-
-        let titleRow = NSStackView()
-        titleRow.orientation = .horizontal
-        titleRow.alignment = .centerY
-        titleRow.spacing = 8
-        titleRow.addArrangedSubview(label("账号与渠道健康", font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor))
-        titleRow.addArrangedSubview(NSView())
-        let overallHealth = snapshot.healthRatio
-        titleRow.addArrangedSubview(pillLabel(overallHealth.displayValue, color: healthColor(overallHealth)))
-        column.addArrangedSubview(titleRow)
-        titleRow.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-
-        let focusKeys: Set<String> = ["codex", "claude", "antigravity", "xai"]
-        let focusPools = snapshot.providers.filter { focusKeys.contains($0.provider.key) }
-        if !focusPools.isEmpty {
-            let grid = NSStackView()
-            grid.orientation = .vertical
-            grid.alignment = .leading
-            grid.spacing = 6
-
-            var tiles: [NSView] = []
-            for start in stride(from: 0, to: min(focusPools.count, 4), by: 2) {
-                let row = NSStackView()
-                row.orientation = .horizontal
-                row.alignment = .top
-                row.spacing = 6
-                row.distribution = .fillEqually
-
-                let end = min(start + 2, min(focusPools.count, 4))
-                for pool in focusPools[start..<end] {
-                    let tile = providerPulseView(pool)
-                    row.addArrangedSubview(tile)
-                    tiles.append(tile)
-                }
-                if end - start == 1 {
-                    let spacer = NSView()
-                    row.addArrangedSubview(spacer)
-                    if let tile = tiles.last {
-                        spacer.heightAnchor.constraint(equalTo: tile.heightAnchor).isActive = true
-                    }
-                }
-
-                grid.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: grid.widthAnchor).isActive = true
-            }
-            if let firstTile = tiles.first {
-                for tile in tiles.dropFirst() {
-                    tile.heightAnchor.constraint(equalTo: firstTile.heightAnchor).isActive = true
-                }
-            }
-
-            column.addArrangedSubview(grid)
-            grid.widthAnchor.constraint(equalTo: column.widthAnchor).isActive = true
-        }
-        return card
-    }
-
-    /// Small metric used by non-dashboard utility screens such as routing.
     private func compactStatView(value: String, label labelText: String, color: NSColor) -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -1582,66 +1593,6 @@ final class PopoverViewController: NSViewController {
         return stack
     }
 
-    private func providerPulseView(_ pool: ProviderPool) -> NSView {
-        let accent = providerAccentColor(pool.provider.accentName)
-        let tile = RoundedView(
-            fill: accent.withAlphaComponent(0.09),
-            border: accent.withAlphaComponent(0.14),
-            radius: 10
-        )
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 5
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        tile.addSubview(stack)
-
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = 4
-        let icon = NSImageView(image: NSImage(systemSymbolName: pool.provider.symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .semibold)) ?? NSImage())
-        icon.contentTintColor = accent
-        header.addArrangedSubview(icon)
-        let name = label(pool.provider.displayName, font: .systemFont(ofSize: 10, weight: .semibold), color: .secondaryLabelColor)
-        name.lineBreakMode = .byTruncatingTail
-        header.addArrangedSubview(name)
-        header.addArrangedSubview(NSView())
-
-        let health = pool.healthRatio
-        let value = label(
-            health.displayValue,
-            font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
-            color: healthColor(health)
-        )
-        value.alignment = .right
-        value.toolTip = "健康账号 / 凭据"
-        header.addArrangedSubview(value)
-        stack.addArrangedSubview(header)
-        header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        if let averages = providerQuotaSummaryView(pool) {
-            stack.addArrangedSubview(averages)
-            averages.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -8),
-            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: 7),
-            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -7)
-        ])
-        return tile
-    }
-
-    private func healthColor(_ ratio: AccountHealthRatio) -> NSColor {
-        guard ratio.total > 0 else { return .tertiaryLabelColor }
-        if ratio.isFullyHealthy { return .systemGreen }
-        if ratio.healthy == 0 { return .systemRed }
-        return .systemOrange
-    }
-
     private func statView(value: String, label labelText: String, color: NSColor) -> NSView {
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -1654,245 +1605,6 @@ final class PopoverViewController: NSViewController {
         descLabel.alignment = .center
         stack.addArrangedSubview(descLabel)
         return stack
-    }
-
-    private func providerSections(_ providers: [ProviderPool]) -> NSView {
-        let populated = providers.filter { !$0.accounts.isEmpty }
-        guard !populated.isEmpty else {
-            return placeholderCard(
-                symbol: "tray",
-                title: "No accounts",
-                detail: "The pool didn’t return any accounts."
-            )
-        }
-
-        let scroll = NSScrollView()
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .noBorder
-        scroll.drawsBackground = false
-        scroll.scrollerStyle = .overlay
-        scroll.automaticallyAdjustsContentInsets = false
-        scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-
-        let stack = TopAlignedStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 4, right: 0)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        scroll.documentView = stack
-
-        NSLayoutConstraint.activate([
-            stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
-        ])
-
-        for pool in populated {
-            let section = providerSection(pool)
-            stack.addArrangedSubview(section)
-            section.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-
-        scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
-        return scroll
-    }
-
-    private func providerSection(_ pool: ProviderPool) -> NSView {
-        let section = TopAlignedStackView()
-        section.orientation = .vertical
-        section.alignment = .leading
-        section.spacing = 6
-        section.translatesAutoresizingMaskIntoConstraints = false
-        let header = providerHeader(pool)
-        section.addArrangedSubview(header)
-        header.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
-
-        let cards = TopAlignedStackView()
-        cards.orientation = .vertical
-        cards.alignment = .leading
-        cards.spacing = 6
-        cards.translatesAutoresizingMaskIntoConstraints = false
-
-        for account in pool.accounts {
-            let row = accountRow(account, supportsUsage: pool.provider.supportsUsage)
-            cards.addArrangedSubview(row)
-            row.widthAnchor.constraint(equalTo: cards.widthAnchor).isActive = true
-        }
-        section.addArrangedSubview(cards)
-        cards.widthAnchor.constraint(equalTo: section.widthAnchor).isActive = true
-        return section
-    }
-
-    private func providerHeader(_ pool: ProviderPool) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-
-        let accent = providerAccentColor(pool.provider.accentName)
-
-        let badge = RoundedView(
-            fill: accent.withAlphaComponent(0.16),
-            border: .clear,
-            radius: 6
-        )
-        badge.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            badge.widthAnchor.constraint(equalToConstant: 22),
-            badge.heightAnchor.constraint(equalToConstant: 22)
-        ])
-
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-        let icon = NSImageView(image: NSImage(systemSymbolName: pool.provider.symbolName, accessibilityDescription: nil)?
-            .withSymbolConfiguration(symbolConfig) ?? NSImage())
-        icon.contentTintColor = accent
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        badge.addSubview(icon)
-        NSLayoutConstraint.activate([
-            icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor)
-        ])
-
-        row.addArrangedSubview(badge)
-
-        let title = label(pool.provider.displayName, font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor)
-        row.addArrangedSubview(title)
-
-        if isConfigChannelKey(pool.provider.key) {
-            let hint = label("配置渠道", font: .systemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
-            row.addArrangedSubview(hint)
-        } else if !pool.provider.supportsUsage {
-            let hint = label("identity only", font: .systemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
-            row.addArrangedSubview(hint)
-        }
-
-        row.addArrangedSubview(NSView())
-
-        let health = pool.healthRatio
-        let healthTint = healthColor(health)
-        let countPill = RoundedView(
-            fill: healthTint.withAlphaComponent(0.12),
-            border: .clear,
-            radius: 8
-        )
-        let countLabel = label(health.displayValue, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), color: healthTint)
-        countLabel.translatesAutoresizingMaskIntoConstraints = false
-        countPill.addSubview(countLabel)
-        countPill.toolTip = "健康账号 / 凭据"
-        NSLayoutConstraint.activate([
-            countLabel.centerXAnchor.constraint(equalTo: countPill.centerXAnchor),
-            countLabel.centerYAnchor.constraint(equalTo: countPill.centerYAnchor),
-            countPill.widthAnchor.constraint(greaterThanOrEqualToConstant: 34),
-            countPill.heightAnchor.constraint(equalToConstant: 18),
-            countLabel.leadingAnchor.constraint(equalTo: countPill.leadingAnchor, constant: 6),
-            countLabel.trailingAnchor.constraint(equalTo: countPill.trailingAnchor, constant: -6)
-        ])
-        row.addArrangedSubview(countPill)
-        return row
-    }
-
-    private func providerQuotaSummaryView(_ pool: ProviderPool) -> NSView? {
-        let averages = pool.quotaAverages
-        guard !averages.isEmpty else { return nil }
-
-        typealias MetricPair = (
-            title: String,
-            firstKind: ProviderQuotaMetricKind,
-            firstLabel: String,
-            secondKind: ProviderQuotaMetricKind,
-            secondLabel: String
-        )
-        let pairs: [MetricPair]
-        switch pool.provider.key {
-        case "codex":
-            pairs = [("池平均", .codexFiveHour, "5h", .codexSevenDay, "7d")]
-        case "claude":
-            pairs = [("池平均", .claudeFiveHour, "5h", .claudeSevenDay, "7d")]
-        case "antigravity":
-            pairs = [
-                ("Gemini", .antigravityGeminiFiveHour, "5h", .antigravityGeminiSevenDay, "7d"),
-                ("Claude/GPT", .antigravityClaudeGPTFiveHour, "5h", .antigravityClaudeGPTSevenDay, "7d")
-            ]
-        case "devin":
-            pairs = [("池平均", .devinDaily, "日", .devinWeekly, "周")]
-        case "xai":
-            pairs = [("池平均", .xaiWeekly, "周", .xaiMonthly, "月")]
-        default:
-            return nil
-        }
-
-        let accent = providerAccentColor(pool.provider.accentName)
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        for pair in pairs {
-            let first = averages.first { $0.kind == pair.firstKind }
-            let second = averages.first { $0.kind == pair.secondKind }
-            let tile = providerAverageTile(
-                title: pair.title,
-                firstLabel: pair.firstLabel,
-                first: first,
-                secondLabel: pair.secondLabel,
-                second: second,
-                accent: accent,
-                totalAccounts: pool.accounts.count
-            )
-            stack.addArrangedSubview(tile)
-            tile.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
-        return stack
-    }
-
-    private func providerAverageTile(
-        title: String,
-        firstLabel: String,
-        first: ProviderQuotaAverage?,
-        secondLabel: String,
-        second: ProviderQuotaAverage?,
-        accent: NSColor,
-        totalAccounts: Int
-    ) -> NSView {
-        let tile = RoundedView(
-            fill: accent.withAlphaComponent(0.065),
-            border: accent.withAlphaComponent(0.11),
-            radius: 9
-        )
-        let stack = NSStackView()
-        stack.orientation = .horizontal
-        stack.alignment = .firstBaseline
-        stack.spacing = 6
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        tile.addSubview(stack)
-
-        let titleLabel = label(title, font: .systemFont(ofSize: 9, weight: .semibold), color: accent)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        stack.addArrangedSubview(titleLabel)
-        stack.addArrangedSubview(NSView())
-        let firstValue = first?.remainingPercent.map(displayPercent) ?? "--"
-        let secondValue = second?.remainingPercent.map(displayPercent) ?? "--"
-        let value = label(
-            "\(firstLabel) \(firstValue)  ·  \(secondLabel) \(secondValue)",
-            font: .monospacedDigitSystemFont(ofSize: 9, weight: .semibold),
-            color: .labelColor
-        )
-        value.alignment = .right
-        value.lineBreakMode = .byTruncatingTail
-        value.setContentHuggingPriority(.required, for: .horizontal)
-        stack.addArrangedSubview(value)
-
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: tile.leadingAnchor, constant: 7),
-            stack.trailingAnchor.constraint(equalTo: tile.trailingAnchor, constant: -7),
-            stack.topAnchor.constraint(equalTo: tile.topAnchor, constant: 4),
-            stack.bottomAnchor.constraint(equalTo: tile.bottomAnchor, constant: -4)
-        ])
-        let firstCount = first?.contributingAccounts ?? 0
-        let secondCount = second?.contributingAccounts ?? 0
-        tile.toolTip = "按账号等权平均剩余额度 · \(firstLabel) \(firstCount)/\(totalAccounts) · \(secondLabel) \(secondCount)/\(totalAccounts)"
-        return tile
     }
 
     private func providerAccentColor(_ name: String) -> NSColor {
@@ -1912,115 +1624,6 @@ final class PopoverViewController: NSViewController {
         }
     }
 
-    private func accountRow(_ account: AccountQuota, supportsUsage: Bool = true) -> NSView {
-        if !supportsUsage {
-            return compactAccountRow(account)
-        }
-        let card = clickableCardView()
-        card.onClick = { [weak self] in self?.openDetail(account) }
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
-            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10)
-        ])
-
-        let top = NSStackView()
-        top.orientation = .horizontal
-        top.alignment = .centerY
-        top.spacing = 8
-        top.translatesAutoresizingMaskIntoConstraints = false
-
-        top.addArrangedSubview(statusDot(account))
-
-        let name = label(account.auth.displayName, font: .systemFont(ofSize: 13, weight: .medium), color: .labelColor)
-        name.lineBreakMode = .byTruncatingMiddle
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        top.addArrangedSubview(name)
-        top.addArrangedSubview(NSView())
-
-        if let plan = account.effectivePlanType, !plan.isEmpty {
-            top.addArrangedSubview(planPill(text: plan))
-        }
-        stack.addArrangedSubview(top)
-        top.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-        if account.isDisabled {
-            stack.addArrangedSubview(noteLabel(text: "Paused"))
-        } else if let error = account.errorMessage, !error.isEmpty {
-            stack.addArrangedSubview(noteLabel(text: trimError(error), color: .systemRed))
-        } else if account.isUnavailable {
-            stack.addArrangedSubview(noteLabel(text: "Unavailable"))
-        } else if account.usage?.hasQuotaSignal == true {
-            let presentation = dashboardQuotaRows(for: account)
-            for (labelText, window) in presentation.rows {
-                let row = quotaLine(label: labelText, window: window)
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            }
-            if presentation.hiddenCount > 0 {
-                stack.addArrangedSubview(noteLabel(text: "另有 \(presentation.hiddenCount) 项额度，点击查看完整详情"))
-            }
-        } else {
-            stack.addArrangedSubview(noteLabel(text: "No quota signal yet"))
-        }
-        return card
-    }
-
-    private func dashboardQuotaRows(
-        for account: AccountQuota
-    ) -> (rows: [(String, QuotaWindow?)], hiddenCount: Int) {
-        let providerKey = ProviderCatalog.info(for: account.auth.normalizedProvider).key
-        if account.auth.isCodexLike {
-            let rows = quotaRows(for: account.usage)
-            return (Array(rows.prefix(3)), max(0, rows.count - 3))
-        }
-
-        let kinds: [ProviderQuotaMetricKind]
-        switch providerKey {
-        case "claude":
-            kinds = [.claudeFiveHour, .claudeSevenDay]
-        case "antigravity":
-            kinds = [
-                .antigravityGeminiFiveHour,
-                .antigravityGeminiSevenDay,
-                .antigravityClaudeGPTFiveHour,
-                .antigravityClaudeGPTSevenDay
-            ]
-        case "xai":
-            kinds = [.xaiWeekly, .xaiMonthly]
-        default:
-            let rows = quotaRows(for: account.usage)
-            return (Array(rows.prefix(3)), max(0, rows.count - 3))
-        }
-
-        let rows: [(String, QuotaWindow?)] = kinds.map { kind in
-            (kind.cardLabel, Optional(kind.averagedWindow(in: account) ?? missingQuotaWindow(for: kind)))
-        }
-        return (rows, 0)
-    }
-
-    private func missingQuotaWindow(for kind: ProviderQuotaMetricKind) -> QuotaWindow {
-        QuotaWindow(
-            id: "dashboard-missing-\(kind.rawValue)",
-            label: kind.cardLabel,
-            usedPercent: nil,
-            remainingPercent: nil,
-            resetAfterSeconds: nil,
-            resetAt: nil,
-            displayValue: "—",
-            amountText: nil,
-            detailText: nil,
-            isUsable: nil
-        )
-    }
-
     private func quotaRows(for usage: UsageSnapshot?) -> [(String, QuotaWindow?)] {
         guard let usage else { return [] }
         var rows: [(String, QuotaWindow?)] = []
@@ -2036,58 +1639,11 @@ final class PopoverViewController: NSViewController {
         return rows
     }
 
-    private func compactAccountRow(_ account: AccountQuota) -> NSView {
-        let card = clickableCardView()
-        card.onClick = { [weak self] in self?.openDetail(account) }
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = 8
-        row.translatesAutoresizingMaskIntoConstraints = false
-        card.addSubview(row)
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
-            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
-            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 8),
-            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8)
-        ])
-
-        row.addArrangedSubview(statusDot(account))
-
-        let name = label(account.auth.displayName, font: .systemFont(ofSize: 13, weight: .medium), color: .labelColor)
-        name.lineBreakMode = .byTruncatingMiddle
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        row.addArrangedSubview(name)
-        row.addArrangedSubview(NSView())
-
-        if let plan = account.effectivePlanType, !plan.isEmpty {
-            row.addArrangedSubview(planPill(text: plan))
-        }
-
-        let (statusText, statusColor) = compactStatus(for: account)
-        let statusLabel = label(statusText, font: .systemFont(ofSize: 11, weight: .medium), color: statusColor)
-        row.addArrangedSubview(statusLabel)
-        return card
-    }
-
-    private func compactStatus(for account: AccountQuota) -> (String, NSColor) {
-        if account.errorMessage?.isEmpty == false {
-            return ("Error", .systemRed)
-        }
-        if account.isDisabled {
-            return ("Paused", .tertiaryLabelColor)
-        }
-        if account.isUnavailable {
-            return ("Unavailable", .tertiaryLabelColor)
-        }
-        return ("Ready", .secondaryLabelColor)
-    }
-
     private func quotaLine(label labelText: String, window: QuotaWindow?) -> NSView {
         let container = NSStackView()
         container.orientation = .vertical
         container.alignment = .leading
-        container.spacing = 4
+        container.spacing = 6
 
         let header = NSStackView()
         header.orientation = .horizontal
@@ -2096,7 +1652,8 @@ final class PopoverViewController: NSViewController {
         container.addArrangedSubview(header)
         header.widthAnchor.constraint(equalTo: container.widthAnchor).isActive = true
 
-        let titleLabel = label(labelText, font: .systemFont(ofSize: 11, weight: .semibold), color: .secondaryLabelColor)
+        let titleLabel = label(labelText, font: .systemFont(ofSize: 12, weight: .semibold), color: .labelColor)
+        titleLabel.toolTip = labelText
         titleLabel.lineBreakMode = .byTruncatingMiddle
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         header.addArrangedSubview(titleLabel)
@@ -2108,10 +1665,17 @@ final class PopoverViewController: NSViewController {
         meta.spacing = 8
         header.addArrangedSubview(meta)
 
+        let reset = label(resetText(window), font: .monospacedDigitSystemFont(ofSize: 11, weight: .regular), color: .secondaryLabelColor)
+        reset.alignment = .right
+        reset.lineBreakMode = .byTruncatingTail
+        reset.toolTip = reset.stringValue
+        reset.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        meta.addArrangedSubview(reset)
+
         let displayValue = window?.displayValue.flatMap { $0 == "--" ? nil : $0 }
             ?? window?.remainingPercent.map { displayPercent($0) }
-            ?? ""
-        let percent = label(displayValue, font: .monospacedDigitSystemFont(ofSize: 11, weight: .semibold), color: .labelColor)
+            ?? "—"
+        let percent = label(displayValue, font: .monospacedDigitSystemFont(ofSize: 12, weight: .semibold), color: .labelColor)
         percent.alignment = .right
         percent.setContentHuggingPriority(.required, for: .horizontal)
         meta.addArrangedSubview(percent)
@@ -2123,11 +1687,6 @@ final class PopoverViewController: NSViewController {
             amount.setContentHuggingPriority(.required, for: .horizontal)
             meta.addArrangedSubview(amount)
         }
-
-        let reset = label(resetText(window), font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular), color: .tertiaryLabelColor)
-        reset.alignment = .right
-        reset.setContentHuggingPriority(.required, for: .horizontal)
-        meta.addArrangedSubview(reset)
 
         if let remaining = window?.remainingPercent {
             let bar = QuotaBarView()
@@ -2179,7 +1738,13 @@ final class PopoverViewController: NSViewController {
                 listStack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: listStack.widthAnchor).isActive = true
             }
-            addFullWidth(listStack, to: root)
+            let scroll = NSScrollView()
+            scroll.hasVerticalScroller = true
+            scroll.drawsBackground = false
+            scroll.documentView = listStack
+            listStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+            addFullWidth(scroll, to: root)
+            return
         }
 
         let spacer = NSView()
@@ -3158,91 +2723,79 @@ final class PopoverViewController: NSViewController {
 
     // MARK: - Account detail
 
-    private func openDetail(_ account: AccountQuota) {
+    private func showDashboard() {
+        state.screen = .dashboard
+        render()
+    }
+
+    func showAccount(_ account: AccountQuota) {
+        guard state.detailAccount != account else { return }
+        let changed = state.detailAccount?.auth != account.auth
+        if changed {
+            cancelDetailLoad()
+            detailScroll = nil
+            state.toast = nil
+            state.detailModels = []
+            state.detailModelsError = nil
+        }
+        state.screen = .detail
         state.detailAccount = account
-        state.detailModels = []
-        state.detailModelsError = nil
+        if let models = account.configModels {
+            state.detailModels = models
+            render()
+        } else if changed {
+            loadDetail(refreshQuota: false)
+        } else {
+            render()
+        }
+    }
+
+    func cancelDetailLoad() {
+        detailTask?.cancel()
+        detailTask = nil
         state.detailModelsLoading = false
         state.detailRefreshing = false
-        state.screen = .detail
-        // Config-channel credentials carry their models in the snapshot; the
-        // per-auth models endpoint only knows file/OAuth credentials.
-        if let configModels = account.configModels {
-            state.detailModels = configModels
+    }
+
+    private func loadDetail(refreshQuota: Bool) {
+        guard let account = state.detailAccount, account.configModels == nil, state.settings.isConfigured else {
             render()
             return
         }
-        render()
-        loadDetailModels(for: account)
-    }
-
-    private func showDashboard() {
-        state.screen = .dashboard
-        state.detailAccount = nil
-        state.detailModels = []
-        render()
-    }
-
-    private func loadDetailModels(for account: AccountQuota) {
-        guard state.settings.isConfigured else { return }
+        cancelDetailLoad()
+        state.detailRefreshing = refreshQuota
         state.detailModelsLoading = true
+        state.detailModelsError = nil
         render()
-        let settings = state.settings
-        let accountID = account.id
-        Task { @MainActor [weak self] in
-            let client = CLIProxyAPIClient(settings: settings)
+        let client = CLIProxyAPIClient(settings: state.settings)
+        detailTask = Task { @MainActor [weak self] in
+            async let models = client.fetchModels(for: account.auth)
+            if refreshQuota {
+                let refreshed = await client.refreshUsage(for: account.auth, detail: account.detail)
+                guard !Task.isCancelled, self?.state.detailAccount?.auth == account.auth else { return }
+                self?.onAccountRefresh?(refreshed)
+            }
             do {
-                let models = try await client.fetchModels(for: account.auth)
-                guard let self, self.state.screen == .detail, self.state.detailAccount?.id == accountID else { return }
-                self.state.detailModels = models
-                self.state.detailModelsLoading = false
-                self.render()
+                let result = try await models
+                guard !Task.isCancelled else { return }
+                self?.state.detailModels = result
             } catch {
-                guard let self, self.state.screen == .detail, self.state.detailAccount?.id == accountID else { return }
-                self.state.detailModelsError = error.localizedDescription
-                self.state.detailModelsLoading = false
-                self.render()
+                guard !Task.isCancelled else { return }
+                self?.state.detailModelsError = error.localizedDescription
             }
-        }
-    }
-
-    private func refreshDetail() {
-        guard let account = state.detailAccount, state.settings.isConfigured else { return }
-        // Config-channel credentials have no live usage and their models come from
-        // the snapshot; there is nothing fresher to fetch per credential.
-        if account.configModels != nil {
-            return
-        }
-        state.detailRefreshing = true
-        state.detailModelsLoading = true
-        render()
-        let settings = state.settings
-        let accountID = account.id
-        let existingDetail = account.detail
-        Task { @MainActor [weak self] in
-            let client = CLIProxyAPIClient(settings: settings)
-            let refreshed = await client.refreshUsage(for: account.auth, detail: existingDetail)
-            let models = try? await client.fetchModels(for: account.auth)
-            guard let self, self.state.screen == .detail, self.state.detailAccount?.id == accountID else { return }
-            self.state.detailAccount = refreshed
-            if let models {
-                self.state.detailModels = models
-                self.state.detailModelsError = nil
-            }
-            self.state.detailRefreshing = false
-            self.state.detailModelsLoading = false
-            self.render()
+            self?.state.detailRefreshing = false
+            self?.state.detailModelsLoading = false
+            self?.detailTask = nil
+            self?.render()
         }
     }
 
     private func renderDetail(in root: NSStackView) {
-        guard let account = state.detailAccount else {
-            renderDashboard(in: root)
-            return
-        }
+        guard let account = state.detailAccount else { return }
         addFullWidth(detailHeader(account), to: root)
 
         let scroll = NSScrollView()
+        detailScroll = scroll
         scroll.hasVerticalScroller = true
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
@@ -3269,17 +2822,21 @@ final class PopoverViewController: NSViewController {
 
         addSection(detailHeroCard(account))
         addSection(detailQuotaCard(account))
-        addSection(detailRunStatusCard(account))
+        if account.configModels == nil { addSection(detailRunStatusCard(account)) }
         if let detail = account.detail {
-            if detail.totalRequests > 0 || !detail.recentRequests.isEmpty {
+            if !detail.recentRequests.isEmpty {
                 addSection(detailRecentRequestsCard(detail))
             }
             if !detail.activeModelCooldowns.isEmpty {
                 addSection(detailModelCooldownCard(detail))
             }
         }
-        addSection(detailModelsCard(account))
-        addSection(detailAccountInfoCard(account))
+        let bottom = NSStackView(views: [detailModelsCard(account), detailAccountInfoCard(account)])
+        bottom.orientation = .horizontal
+        bottom.alignment = .top
+        bottom.distribution = .fillEqually
+        bottom.spacing = 12
+        addSection(bottom)
 
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
         addFullWidth(scroll, to: root)
@@ -3291,23 +2848,20 @@ final class PopoverViewController: NSViewController {
         row.alignment = .centerY
         row.spacing = 8
 
-        let back = circularIconButton(symbol: "chevron.left", tooltip: "Back") { [weak self] in
-            self?.showDashboard()
-        }
-        row.addArrangedSubview(back)
-
-        let title = label(account.auth.displayName, font: .systemFont(ofSize: 16, weight: .semibold), color: .labelColor)
-        title.lineBreakMode = .byTruncatingMiddle
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let title = label("账号详情", font: .systemFont(ofSize: 14, weight: .semibold), color: .secondaryLabelColor)
         row.addArrangedSubview(title)
         row.addArrangedSubview(NSView())
 
-        let refresh = circularIconButton(symbol: "arrow.clockwise", tooltip: "Refresh") { [weak self] in
-            self?.refreshDetail()
+        if account.configModels == nil {
+            let title = account.auth.supportsLiveQuota && !account.isDisabled ? "刷新额度和模型" : "刷新模型"
+            let refresh = linkButton(title: state.detailRefreshing ? "正在刷新…" : title) { [weak self] in
+                self?.loadDetail(refreshQuota: true)
+            }
+            refresh.font = .systemFont(ofSize: 13, weight: .medium)
+            refresh.contentTintColor = .controlAccentColor
+            refresh.isEnabled = !state.detailRefreshing
+            row.addArrangedSubview(refresh)
         }
-        // Config-channel credentials have nothing fresher to fetch per credential.
-        refresh.isEnabled = !state.detailRefreshing && account.configModels == nil
-        row.addArrangedSubview(refresh)
         return row
     }
 
@@ -3341,15 +2895,19 @@ final class PopoverViewController: NSViewController {
         let copiedEmail = firstNonEmpty(account.auth.email) != nil
         let name = copyableLabelRow(
             text: account.auth.displayName,
-            font: .systemFont(ofSize: 14, weight: .semibold),
+            font: .systemFont(ofSize: 21, weight: .bold),
             color: .labelColor,
             copyValue: copyValue,
             notice: copiedEmail ? "已复制邮箱" : "已复制账号"
         )
         titleStack.addArrangedSubview(name)
         let provider = ProviderCatalog.info(for: account.auth.normalizedProvider).displayName
-        let subtitle = account.effectivePlanType.map { "\(provider) · \($0.capitalized)" } ?? provider
-        titleStack.addArrangedSubview(label(subtitle, font: .systemFont(ofSize: 11, weight: .regular), color: .secondaryLabelColor))
+        let email = account.auth.email == account.auth.displayName ? nil : account.auth.email
+        let subtitle = [provider, account.effectivePlanType, email].compactMap { $0 }.joined(separator: " · ")
+        let subtitleLabel = label(subtitle, font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
+        subtitleLabel.lineBreakMode = .byTruncatingMiddle
+        subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        titleStack.addArrangedSubview(subtitleLabel)
         top.addArrangedSubview(titleStack)
         top.addArrangedSubview(NSView())
         let status = detailStatus(account)
@@ -3357,22 +2915,6 @@ final class PopoverViewController: NSViewController {
         stack.addArrangedSubview(top)
         top.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-        let counters = NSStackView()
-        counters.orientation = .horizontal
-        counters.distribution = .fillEqually
-        counters.alignment = .centerY
-        counters.spacing = 0
-        if let configModels = account.configModels {
-            // Config credentials have no request stats; show what we do know.
-            counters.addArrangedSubview(statView(value: "\(configModels.count)", label: "模型", color: .labelColor))
-            counters.addArrangedSubview(statView(value: "配置", label: "来源", color: .secondaryLabelColor))
-        } else {
-            counters.addArrangedSubview(statView(value: "\(account.detail?.success ?? 0)", label: "成功", color: .systemGreen))
-            counters.addArrangedSubview(statView(value: "\(account.detail?.failed ?? 0)", label: "失败", color: .systemRed))
-            counters.addArrangedSubview(statView(value: displayPercent(account.lowestRemainingPercent), label: "最低剩余", color: summaryColor(account.lowestRemainingPercent)))
-        }
-        stack.addArrangedSubview(counters)
-        counters.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         return card
     }
 
@@ -3382,7 +2924,8 @@ final class PopoverViewController: NSViewController {
                 let note = noteLabel(text: trimError(error), color: .systemRed)
                 stack.addArrangedSubview(note)
                 note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-            } else if account.usage?.hasQuotaSignal == true {
+            }
+            if account.usage?.hasQuotaSignal == true {
                 for (labelText, window) in quotaRows(for: account.usage) {
                     let row = quotaLine(label: labelText, window: window)
                     stack.addArrangedSubview(row)
@@ -3390,12 +2933,14 @@ final class PopoverViewController: NSViewController {
                 }
             } else {
                 let text: String
-                if account.auth.disabled {
+                if account.isDisabled {
                     text = "已暂停"
                 } else if account.configModels != nil {
                     text = "配置渠道（config.yaml），无实时额度信息"
+                } else if account.auth.supportsLiveQuota {
+                    text = "暂无有效额度数据，请刷新"
                 } else {
-                    text = account.auth.isDevin ? "暂无有效额度观测，请刷新" : "该来源仅显示身份状态"
+                    text = "该来源仅显示身份状态"
                 }
                 let note = noteLabel(text: text)
                 stack.addArrangedSubview(note)
@@ -3405,7 +2950,7 @@ final class PopoverViewController: NSViewController {
                 let text = date.map { "服务端观测于 \(absoluteTime($0))" } ?? "服务端未提供额度观测时间"
                 stack.addArrangedSubview(noteLabel(text: text))
             } else if let date = account.usage?.fetchedAt {
-                stack.addArrangedSubview(label("同步于 \(relativeShort(date))", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor))
+                stack.addArrangedSubview(label("同步于 \(absoluteTime(date))", font: .systemFont(ofSize: 11), color: .secondaryLabelColor))
             }
         }
     }
@@ -3419,6 +2964,16 @@ final class PopoverViewController: NSViewController {
                 let row = detailRow(title: title, value: value)
                 stack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                added = true
+            }
+            if let detail, let rate = detail.successRate {
+                let counters = NSStackView()
+                counters.orientation = .horizontal
+                counters.distribution = .fillEqually
+                counters.addArrangedSubview(statView(value: String(format: "%.1f%%", rate * 100), label: "请求成功率", color: .labelColor))
+                counters.addArrangedSubview(statView(value: "\(detail.success)", label: "成功", color: .systemGreen))
+                counters.addArrangedSubview(statView(value: "\(detail.failed)", label: "失败", color: .systemRed))
+                addFullWidth(counters, to: stack)
                 added = true
             }
             addRow("原因", detail?.activeCooldowns.first(where: { $0.scope == "credential" })?.reasonDescription ?? detail?.quotaReason ?? account.auth.statusMessage)
@@ -3443,8 +2998,6 @@ final class PopoverViewController: NSViewController {
 
     private func detailRecentRequestsCard(_ detail: AccountDetail) -> NSView {
         detailSectionCard(title: "最近请求", symbol: "chart.bar.xaxis") { stack in
-            let summary = label("累计成功 \(detail.success) · 失败 \(detail.failed)", font: .systemFont(ofSize: 11, weight: .medium), color: .secondaryLabelColor)
-            stack.addArrangedSubview(summary)
             if !detail.recentRequests.isEmpty {
                 let chart = RequestBarsView(buckets: detail.recentRequests)
                 chart.heightAnchor.constraint(equalToConstant: 40).isActive = true
@@ -3506,14 +3059,14 @@ final class PopoverViewController: NSViewController {
                 stack.addArrangedSubview(row)
                 row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             }
-            addRow("Provider", ProviderCatalog.info(for: auth.normalizedProvider).displayName)
+            addRow("服务商", ProviderCatalog.info(for: auth.normalizedProvider).displayName)
             addRow("邮箱", auth.email, copyable: true)
             addRow("项目", auth.projectID)
             addRow("账号类型", detail?.accountType)
             addRow("账号标识", auth.account, copyable: true)
             addRow("ChatGPT Account ID", detail?.chatgptAccountID ?? auth.accountID, copyable: true)
             addRow("Auth Index", auth.authIndex.isEmpty ? nil : auth.authIndex)
-            addRow("计划", account.effectivePlanType?.capitalized)
+            addRow("套餐", account.effectivePlanType)
             addRow("模型前缀", auth.prefix)
             if auth.isXAI, let usingAPI = auth.usingAPI {
                 addRow("Grok 路径", usingAPI ? "xAI 官方 API" : "Grok CLI Chat Proxy")
@@ -3683,10 +3236,11 @@ final class PopoverViewController: NSViewController {
             if remaining <= 15 { return ("紧张", .systemRed) }
             if remaining <= 35 { return ("偏低", .systemOrange) }
         }
-        if account.usage?.hasQuotaSignal == true || account.detail != nil {
+        if account.configModels != nil { return ("配置渠道", .secondaryLabelColor) }
+        if account.usage?.hasQuotaSignal == true {
             return ("可用", .systemGreen)
         }
-        return (account.auth.status ?? "未知", .secondaryLabelColor)
+        return ("额度未知", .secondaryLabelColor)
     }
 
     private func creditsLine(_ credits: AccountCredits) -> String {
@@ -3889,14 +3443,14 @@ final class PopoverViewController: NSViewController {
         if state.isLoading {
             return placeholderCard(
                 symbol: "arrow.triangle.2.circlepath",
-                title: "Refreshing",
-                detail: "Just a moment."
+                title: "正在同步额度",
+                detail: "正在获取服务中的账号…"
             )
         }
         return placeholderCard(
             symbol: "tray",
-            title: "No data",
-            detail: "Tap refresh to load quota."
+            title: "暂无账号",
+            detail: "点击右上角的管理菜单添加账号或切换服务。"
         )
     }
 
@@ -3972,39 +3526,6 @@ final class PopoverViewController: NSViewController {
         textLabel.maximumNumberOfLines = 2
         textLabel.preferredMaxLayoutWidth = popoverWidth - 60
         return textLabel
-    }
-
-    private func planPill(text: String) -> NSView {
-        let formatted = text.lowercased().capitalized
-        let textLabel = label(formatted, font: .systemFont(ofSize: 10, weight: .semibold), color: .secondaryLabelColor)
-        textLabel.alignment = .center
-        let view = RoundedView(
-            fill: NSColor.tertiaryLabelColor.withAlphaComponent(0.14),
-            border: .clear,
-            radius: 5
-        )
-        textLabel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(textLabel)
-        NSLayoutConstraint.activate([
-            textLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 7),
-            textLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -7),
-            textLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: 2),
-            textLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -2)
-        ])
-        return view
-    }
-
-    private func statusDot(_ account: AccountQuota) -> NSView {
-        let dot = NSView()
-        dot.wantsLayer = true
-        dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = statusColor(account).cgColor
-        dot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8)
-        ])
-        return dot
     }
 
     private func label(_ text: String, font: NSFont, color: NSColor) -> NSTextField {
@@ -4098,56 +3619,31 @@ final class PopoverViewController: NSViewController {
     }
 
     private func subtitleText() -> String {
-        if state.isLoading && state.snapshot == nil {
-            return "Refreshing…"
-        }
-        guard let date = state.snapshot?.fetchedAt else {
-            return "Not refreshed"
-        }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        formatter.dateTimeStyle = .named
-        return "Updated \(formatter.localizedString(for: date, relativeTo: Date()))"
+        guard let snapshot = state.snapshot else { return state.isLoading ? "正在刷新…" : "尚未刷新" }
+        let update = state.isLoading ? "正在刷新…" : snapshot.fetchedAt.formatted(date: .omitted, time: .shortened)
+        return "剩余额度 · \(snapshot.summary.totalAccounts) 个账号 · \(update)"
     }
 
     private func resetText(_ window: QuotaWindow?) -> String {
         guard let window else { return "" }
-        if let detail = window.detailText, !detail.isEmpty {
-            return detail
+        let detail = window.detailText ?? ""
+        var date = window.resetAt
+        if date == nil, let seconds = window.resetAfterSeconds, seconds.isFinite,
+           let observed = state.detailAccount?.usage?.fetchedAt {
+            date = observed.addingTimeInterval(seconds)
         }
-        if let seconds = window.resetAfterSeconds {
-            return displayDuration(seconds: seconds)
+        guard let date else { return detail }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "MM-dd HH:mm"
+        let time = formatter.string(from: date)
+        if detail.contains("到期") { return detail }
+        if detail.contains(time) {
+            return detail.replacingOccurrences(of: time, with: "\(time) 重置")
         }
-        if let resetAt = window.resetAt {
-            let remaining = resetAt.timeIntervalSinceNow
-            return remaining > 0 ? displayDuration(seconds: remaining) : "now"
-        }
-        return ""
-    }
-
-    private func statusColor(_ account: AccountQuota) -> NSColor {
-        if account.errorMessage != nil {
-            return .systemRed
-        }
-        if account.isDisabled || account.isUnavailable {
-            return .tertiaryLabelColor
-        }
-        if account.hasUnusableQuotaWindow {
-            return .systemRed
-        }
-        if let remaining = account.lowestRemainingPercent {
-            if remaining <= 15 { return .systemRed }
-            if remaining <= 35 { return .systemOrange }
-            return .systemGreen
-        }
-        return .systemBlue
-    }
-
-    private func summaryColor(_ percent: Double?) -> NSColor {
-        guard let percent else { return .tertiaryLabelColor }
-        if percent <= 15 { return .systemRed }
-        if percent <= 35 { return .systemOrange }
-        return .labelColor
+        if !detail.isEmpty { return "\(detail) · \(time)" }
+        let remaining = date.timeIntervalSinceNow
+        return remaining > 0 ? "\(time) 重置 · 剩余 \(displayDuration(seconds: remaining))" : "\(time) 已重置"
     }
 
     private func trimError(_ text: String) -> String {
@@ -4458,6 +3954,6 @@ final class QuotaBarView: NSView {
         if isUnavailable { return .systemRed }
         if value <= 15 { return .systemRed }
         if value <= 35 { return .systemOrange }
-        return .systemGreen
+        return .systemTeal
     }
 }

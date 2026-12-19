@@ -6,7 +6,8 @@ A menu bar companion for your self-hosted [CLIProxyAPI (CPA)](https://github.com
 
 ## Features
 
-- **Live account overview** — see accounts grouped by provider, remaining quota, and connection issues, with automatic refresh.
+- **Menu bar overview** — scan compact quota rings grouped by provider, with automatic refresh.
+- **Account window** — click a ring to inspect quota windows, reset times, request statistics, and models. Filter by provider or search by account or plan.
 - **Account authorization** — start authorization directly from the app and follow the provider's browser sign-in, without repeatedly opening the CPA web console.
 - **Multiple servers** — save your CPA connections and switch between them from the menu bar.
 - **Models and API keys** — browse models and routing, and create, copy, or remove proxy API keys.
@@ -14,7 +15,7 @@ A menu bar companion for your self-hosted [CLIProxyAPI (CPA)](https://github.com
 
 ## Supported services
 
-Manage CPA accounts for **Claude Code, Codex, Devin, Antigravity, Grok, Kimi, Kimi.ai, and Meta**, plus model and channel information for Gemini, Vertex AI, and OpenAI-compatible providers.
+Manage CPA accounts for **Claude Code, Codex, Devin, Antigravity, Grok, Kimi, Kimi.ai, Meta, GitHub Copilot, and Google AI Ultra**, plus model and channel information for Gemini, Vertex AI, and OpenAI-compatible providers.
 
 Available features depend on your CPA server version and provider. Live quota is shown where the provider supports it; not every service exposes quota data.
 

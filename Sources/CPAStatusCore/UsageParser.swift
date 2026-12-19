@@ -47,6 +47,77 @@ public enum UsageParser {
         return parseGeneric(json, now: now)
     }
 
+    private static func percentage(_ raw: Any?) -> Double? {
+        if let string = raw as? String,
+           string.trimmingCharacters(in: .whitespacesAndNewlines).range(
+               of: #"^[0-9]+(?:\.[0-9]+)?$"#, options: .regularExpression
+           ) == nil { return nil }
+        guard let value = numberValue(raw), (0...100).contains(value) else { return nil }
+        return value
+    }
+
+    static func googleUltra(_ root: [String: Any]) -> UsageSnapshot? {
+        let raw = root["remainingPercentage"] ?? root["remaining_percentage"]
+        let reset = root["resetTime"] ?? root["reset_time"]
+        let remaining = percentage(raw)
+        let resetText = reset as? String
+        let resetAt = dateValue(resetText, now: Date())
+        // Proto3 may omit a zero percentage. Only a valid reset confirms exhaustion.
+        if let raw, !(raw is NSNull), (raw is String || remaining == nil) { return nil }
+        if let reset, !(reset is NSNull) {
+            guard let resetText, resetText.isEmpty || (resetText.contains("T") && resetAt != nil) else { return nil }
+        }
+        guard remaining != nil || resetAt != nil else { return nil }
+        let window = QuotaWindow(
+            id: "google-ultra-monthly", label: "每月额度", usedPercent: 100 - (remaining ?? 0),
+            remainingPercent: remaining ?? 0, resetAfterSeconds: nil, resetAt: resetAt
+        )
+        return UsageSnapshot(planType: nil, primary: window, weekly: nil, rawStatus: nil)
+    }
+
+    static func copilot(_ root: [String: Any]) -> UsageSnapshot? {
+        guard let premium = nested(root, "quota_snapshots", "premium_interactions") as? [String: Any],
+              boolValue(premium["unlimited"]) != true,
+              let remaining = percentage(premium["percent_remaining"]) else { return nil }
+        var amount: String?
+        if let left = numberValue(premium["quota_remaining"]), left >= 0, left.isFinite,
+           let total = numberValue(premium["entitlement"]), total >= 0, total.isFinite {
+            amount = String(format: "%.0f / %.0f", left, total)
+        }
+        let window = QuotaWindow(
+            id: "copilot-premium", label: "高级请求", usedPercent: 100 - remaining,
+            remainingPercent: remaining, resetAfterSeconds: nil,
+            resetAt: dateValue(root["quota_reset_date"], now: Date()), amountText: amount
+        )
+        return UsageSnapshot(planType: firstString(root["copilot_plan"]), primary: window, weekly: nil, rawStatus: nil)
+    }
+
+    static func devin(_ root: [String: Any], now: Date = Date()) -> UsageSnapshot? {
+        guard let status = nested(root, "userStatus", "planStatus") as? [String: Any] else { return nil }
+        func window(_ period: String, label: String) -> QuotaWindow? {
+            let remaining = percentage(status[period + "QuotaRemainingPercent"])
+            let rawReset = status[period + "QuotaResetAtUnix"]
+            let reset = numberValue(rawReset).flatMap { seconds -> Date? in
+                if let string = rawReset as? String,
+                   !string.trimmingCharacters(in: .whitespacesAndNewlines).allSatisfy(\.isNumber) { return nil }
+                guard seconds > 0, seconds < 253402300800, seconds.rounded() == seconds else { return nil }
+                return Date(timeIntervalSince1970: seconds)
+            }
+            if let reset, reset <= now { return nil }
+            guard remaining != nil || reset != nil else { return nil }
+            return QuotaWindow(
+                id: "devin-" + period, label: label, usedPercent: remaining.map { 100 - $0 },
+                remainingPercent: remaining, resetAfterSeconds: nil, resetAt: reset
+            )
+        }
+        let usage = UsageSnapshot(
+            planType: firstString(nested(status, "planInfo", "planName") as? String),
+            primary: window("daily", label: "每日额度"), weekly: window("weekly", label: "每周额度"),
+            rawStatus: nil, fetchedAt: now
+        )
+        return usage.hasQuotaSignal ? usage : nil
+    }
+
     private static func parseWhamPayload(_ root: [String: Any], now: Date) -> UsageSnapshot? {
         let rateLimit = firstDictionary(
             root["rate_limit"],
@@ -203,9 +274,53 @@ public enum UsageParser {
             return nil
         }
 
-        let groups = firstArray(quota["groups"]) ?? []
+        return antigravitySummary(
+            groups: firstArray(quota["groups"]) ?? [],
+            subscription: firstDictionary(root["subscription"]),
+            now: now
+        )
+    }
+
+    /// Daily hosts sometimes only return Claude/GPT. Merge before applying weekly blocks.
+    struct AntigravityGroups {
+        private(set) var groups: [[String: Any]] = []
+        private var groupIndices: [String: Int] = [:]
+        private var bucketIDs: [String: Set<String>] = [:]
+        private(set) var hasGemini = false
+
+        mutating func append(_ rawGroups: [Any]) {
+            for (index, raw) in rawGroups.enumerated() {
+                guard let group = raw as? [String: Any], let buckets = group["buckets"] as? [Any] else { continue }
+                let label = firstString(group["displayName"], group["display_name"], group["name"])
+                    ?? "Quota Group \(index + 1)"
+                let id = stableIdentifier(label, fallback: "quota-group-\(index + 1)")
+                var additions: [[String: Any]] = []
+                for (offset, value) in buckets.enumerated() {
+                    guard let bucket = value as? [String: Any],
+                          fractionOrPercentFractionValue(firstValue(bucket["remainingFraction"], bucket["remaining_fraction"])) != nil
+                    else { continue }
+                    let bucketID = firstString(bucket["bucketId"], bucket["bucket_id"])
+                        ?? "\(firstString(bucket["window"]) ?? "bucket")-\(offset + 1)"
+                    guard bucketIDs[id, default: []].insert(bucketID).inserted else { continue }
+                    if bucketID.lowercased().hasPrefix("gemini-") { hasGemini = true }
+                    additions.append(bucket)
+                }
+                guard !additions.isEmpty else { continue }
+                if let position = groupIndices[id] {
+                    let current = groups[position]["buckets"] as? [[String: Any]] ?? []
+                    groups[position]["buckets"] = current + additions
+                } else {
+                    groupIndices[id] = groups.count
+                    groups.append(["displayName": label, "buckets": additions])
+                }
+            }
+        }
+    }
+
+    static func antigravitySummary(
+        groups: [Any], subscription: [String: Any]?, now: Date = Date()
+    ) -> UsageSnapshot {
         var windows = buildAntigravityQuotaSummaryWindows(groups, now: now)
-        let subscription = firstDictionary(root["subscription"])
         if let paidTier = firstDictionary(subscription?["paidTier"], subscription?["paid_tier"]),
            firstArray(paidTier["availableCredits"], paidTier["available_credits"]) != nil {
             windows.append(buildAntigravityCreditsWindow(paidTier))
@@ -271,7 +386,9 @@ public enum UsageParser {
                     ?? "bucket-\(bucketIndex + 1)"
                 let bucketLabel = firstString(
                     bucket["displayName"],
-                    bucket["display_name"]
+                    bucket["display_name"],
+                    bucket["description"],
+                    bucket["window"]
                 ) ?? rawBucketID
                 let window = firstString(bucket["window"])
                 let rawResetTime = firstString(bucket["resetTime"], bucket["reset_time"])
@@ -732,6 +849,13 @@ public enum UsageParser {
         )
     }
 
+    static func claudeMaxTier(_ raw: String?) -> String? {
+        guard let tier = raw?.lowercased() else { return nil }
+        if tier.hasSuffix("claude_max_20x") { return "Max 20x" }
+        if tier.hasSuffix("claude_max_5x") { return "Max 5x" }
+        return nil
+    }
+
     private static func claudePlanType(_ profile: [String: Any]?) -> String? {
         guard let profile else {
             return nil
@@ -742,6 +866,9 @@ public enum UsageParser {
         let subscriptionStatus = firstString(organization["subscription_status"])?.lowercased()
         if organizationType == "claude_team", subscriptionStatus == "active" {
             return "团队版"
+        }
+        if let tier = claudeMaxTier(firstString(organization["rate_limit_tier"], organization["rateLimitTier"])) {
+            return tier
         }
         let account = firstDictionary(profile["account"]) ?? [:]
         let hasMax = boolValue(account["has_claude_max"])
@@ -758,7 +885,9 @@ public enum UsageParser {
         return nil
     }
 
-    private static func parseKimiPayload(_ root: [String: Any], now: Date) -> UsageSnapshot? {
+    static func parseKimiPayload(
+        _ root: [String: Any], planName: String? = nil, now: Date = Date()
+    ) -> UsageSnapshot? {
         let monthlyTotal = firstDictionary(nested(root, "usages", "limit_month_total"))
         guard root["usage"] != nil || root["limits"] != nil || monthlyTotal != nil else {
             return nil
@@ -785,7 +914,7 @@ public enum UsageParser {
         }
 
         // Plans without a weekly limit report only a monthly used ratio.
-        if let monthlyTotal, let ratio = numberValue(monthlyTotal["used_ratio"]) {
+        if let monthlyTotal, let ratio = numberValue(monthlyTotal["used_ratio"]), (0...1).contains(ratio) {
             var raw: [String: Any] = ["used": Int((ratio * 100).rounded()), "limit": 100]
             raw["reset_time"] = monthlyTotal["reset_time"]
             if let window = buildKimiWindow(id: "kimi-monthly", raw: raw, fallbackLabel: "月限额", now: now) {
@@ -794,7 +923,7 @@ public enum UsageParser {
         }
 
         return UsageSnapshot(
-            planType: nil,
+            planType: planName,
             primary: nil,
             weekly: nil,
             additionalWindows: windows,
@@ -829,16 +958,20 @@ public enum UsageParser {
         }
 
         let label = firstString(raw["name"], raw["title"], raw["scope"]) ?? fallbackLabel
+        let reset = kimiResetDate(raw, now: now)
         return QuotaWindow(
             id: id,
             label: label,
             usedPercent: usedPercent,
             remainingPercent: remainingPercent,
             resetAfterSeconds: nil,
-            resetAt: nil,
+            resetAt: reset,
             displayValue: displayPercent(remainingPercent),
             amountText: limitValue > 0 ? "\(Int(usedValue)) / \(Int(limitValue))" : nil,
-            detailText: kimiResetHint(raw, now: now),
+            detailText: reset.map { date in
+                let remaining = date.timeIntervalSince(now)
+                return remaining > 0 ? "\(displayDuration(seconds: remaining))后重置" : "已重置"
+            },
             isUsable: remainingPercent.map { $0 > 0 }
         )
     }
@@ -876,16 +1009,15 @@ public enum UsageParser {
         }
     }
 
-    private static func kimiResetHint(_ raw: [String: Any], now: Date) -> String? {
+    private static func kimiResetDate(_ raw: [String: Any], now: Date) -> Date? {
         for key in ["reset_at", "resetAt", "reset_time", "resetTime"] {
             if let resetAt = dateValue(raw[key], now: now) {
-                let remaining = resetAt.timeIntervalSince(now)
-                return remaining > 0 ? "\(displayDuration(seconds: remaining))后重置" : "已重置"
+                return resetAt
             }
         }
         for key in ["reset_in", "resetIn", "ttl"] {
             if let seconds = numberValue(raw[key]), seconds > 0 {
-                return "\(displayDuration(seconds: seconds))后重置"
+                return now.addingTimeInterval(seconds)
             }
         }
         return nil
@@ -1802,7 +1934,7 @@ func integerValue(_ value: Any?) -> Int? {
     guard let number = numberValue(value) else {
         return nil
     }
-    return Int(number.rounded(.down))
+    return Int(exactly: number.rounded(.down))
 }
 
 func fractionValue(_ value: Any?) -> Double? {
