@@ -20,14 +20,16 @@ private extension AccountQuota {
     var browserKey: AccountKey { AccountKey(self) }
 
     var ringDescription: String {
-        let identity = [auth.displayName, effectivePlanType].compactMap { $0 }.joined(separator: " · ")
+        var identity = auth.displayName
+        if let email = firstNonEmpty(auth.email), email != identity { identity += " · \(email)" }
+        if let plan = effectivePlanType, overviewPlanName != nil { identity += "\n\(plan)" }
         if isDisabled { return identity + " · 已停用" }
         let status = errorMessage != nil ? " · 刷新失败" : isUnavailable ? " · 不可用" : ""
         guard let window = overviewWindow, let remaining = window.remainingPercent else {
             return identity + status + " · 暂无额度数据"
         }
         let pace = window.elapsedFraction(at: .now, observedAt: usage?.fetchedAt)
-        let hint = pace == nil ? "" : " · \(QuotaPaceMark.hint)"
+        let hint = pace == nil ? "" : "\n\(QuotaPaceMark.hint)"
         return "\(identity)\(status) · \(window.label)剩余 \(displayPercent(remaining))\(hint)"
     }
 }
@@ -155,11 +157,58 @@ struct QuotaOverview: View {
     private struct GridLayout {
         let columnCount: Int
         let diameter: CGFloat
+        let planHeight: CGFloat
+        let planFont: Font
 
         init(_ snapshot: PoolSnapshot) {
             let compact = snapshot.providers.contains { $0.accounts.count > 12 }
             columnCount = compact ? 8 : 6
             diameter = compact ? 42 : 52
+            planHeight = compact ? 14 : 18
+            planFont = .system(size: compact ? 10.5 : 11.5, weight: .medium)
+        }
+    }
+
+    private struct RingButton: View {
+        let account: AccountQuota
+        let layout: GridLayout
+        let showPlan: Bool
+        let action: () -> Void
+        @State private var isHovered = false
+
+        var body: some View {
+            Button(action: action) {
+                VStack(spacing: 0) {
+                    QuotaRing(account: account, size: layout.diameter)
+                    if showPlan {
+                        let label = Text(verbatim: account.overviewPlanName ?? "未知")
+                        ViewThatFits(in: .horizontal) {
+                            label
+                            label.fontWidth(.condensed).minimumScaleFactor(0.9)
+                        }
+                        .font(layout.planFont)
+                        .foregroundStyle(.primary.opacity(0.8))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .allowsTightening(true)
+                        .frame(height: layout.planHeight, alignment: .bottom)
+                        .accessibilityHidden(true)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .background {
+                    if isHovered {
+                        let shape = RoundedRectangle(cornerRadius: 9)
+                        shape.fill(Color.accentColor.opacity(0.12))
+                            .overlay(shape.strokeBorder(Color.accentColor.opacity(0.7)))
+                            .padding(-2)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .onHover { isHovered = $0 }
+            .help(account.ringDescription)
         }
     }
 
@@ -168,7 +217,8 @@ struct QuotaOverview: View {
         let layout = GridLayout(snapshot)
         let gridHeight = snapshot.providers.reduce(CGFloat.zero) { height, pool in
             let rows = (pool.accounts.count + layout.columnCount - 1) / layout.columnCount
-            return height + 32 + CGFloat(rows) * (layout.diameter + 8)
+            let planHeight = pool.overviewPlanLabels == .perAccount ? layout.planHeight : 0
+            return height + 32 + CGFloat(rows) * (layout.diameter + planHeight + 8)
         }
         return min(590, max(224, 116 + gridHeight))
     }
@@ -179,6 +229,7 @@ struct QuotaOverview: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     ForEach(snapshot.providers) { pool in
+                        let plans = pool.overviewPlanLabels
                         VStack(alignment: .leading, spacing: 7) {
                             Button {
                                 open(pool.id, nil)
@@ -187,8 +238,16 @@ struct QuotaOverview: View {
                                     Text(pool.provider.displayName)
                                         .font(.system(size: 13, weight: .semibold))
                                         .lineLimit(1)
-                                    Spacer()
-                                    Text("\(pool.accounts.count)").monospacedDigit()
+                                        .layoutPriority(1)
+                                    if case let .shared(plan) = plans {
+                                        Text("·  \(plan)")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
+                                    Spacer(minLength: 0)
+                                    Text("\(pool.accounts.count)").monospacedDigit().fixedSize()
                                     Image(systemName: "chevron.right").font(.caption.bold())
                                 }
                                 .frame(height: 18)
@@ -202,14 +261,9 @@ struct QuotaOverview: View {
                                 spacing: 8
                             ) {
                                 ForEach(pool.accounts, id: \.browserKey) { account in
-                                    Button {
+                                    RingButton(account: account, layout: layout, showPlan: plans == .perAccount) {
                                         open(nil, account)
-                                    } label: {
-                                        QuotaRing(account: account, size: layout.diameter)
-                                            .contentShape(Rectangle())
                                     }
-                                    .buttonStyle(.plain)
-                                    .help(account.ringDescription)
                                 }
                             }
                         }
@@ -257,7 +311,8 @@ private final class AccountDirectory: ObservableObject {
                 if text.isEmpty { return true }
                 let fields = [
                     pool.provider.displayName, account.auth.displayName, account.auth.name,
-                    account.auth.email, account.auth.account, account.auth.accountID, account.effectivePlanType
+                    account.auth.email, account.auth.account, account.auth.accountID,
+                    account.effectivePlanType, account.overviewPlanName
                 ]
                 return fields.contains { $0?.localizedCaseInsensitiveContains(text) == true }
             }

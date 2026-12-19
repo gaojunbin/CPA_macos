@@ -2,6 +2,39 @@ import XCTest
 @testable import CPAStatusCore
 
 final class DashboardMetricsTests: XCTestCase {
+    func testOverviewOnlySharesAPlanWhenEveryAccountHasIt() {
+        let codex = ProviderCatalog.info(for: "codex")
+        let plus = account(id: "a", provider: "codex", plan: " plus ")
+        let same = account(id: "b", provider: "codex", plan: "PLUS", disabled: true)
+        let missing = account(id: "c", provider: "codex")
+        let unknown = account(id: "d", provider: "codex", plan: "Unknown")
+
+        XCTAssertEqual(ProviderPool(provider: codex, accounts: [plus]).overviewPlanLabels, .shared("Plus"))
+        XCTAssertEqual(ProviderPool(provider: codex, accounts: [plus, same]).overviewPlanLabels, .shared("Plus"))
+        XCTAssertEqual(ProviderPool(provider: codex, accounts: [plus, missing]).overviewPlanLabels, .perAccount)
+        XCTAssertEqual(ProviderPool(provider: codex, accounts: [unknown, plus]).overviewPlanLabels, .perAccount)
+        XCTAssertEqual(ProviderPool(provider: codex, accounts: [missing, unknown]).overviewPlanLabels, .hidden)
+    }
+
+    func testOverviewPlanLabelsFollowLivePlansWithoutChangingDetails() {
+        let claude = ProviderCatalog.info(for: "claude")
+        let first = account(id: "a", provider: "claude", plan: "Max 5x")
+        let second = account(id: "b", provider: "claude", plan: "Max 20x")
+        let pool = ProviderPool(provider: claude, accounts: [first, second])
+        XCTAssertEqual(pool.overviewPlanLabels, .perAccount)
+
+        let usage = UsageSnapshot(planType: "Max 20x", primary: nil, weekly: nil, rawStatus: nil)
+        let updated = AccountQuota(auth: first.auth, usage: usage, errorMessage: nil)
+        let refreshed = PoolSnapshot(providers: [pool]).replacing(updated)
+        XCTAssertEqual(refreshed.providers.first?.overviewPlanLabels, .shared("Max 20x"))
+        XCTAssertEqual(refreshed.accounts.map(\.id), ["a", "b"])
+
+        let ultra = account(id: "c", provider: "antigravity", plan: "Google AI Ultra")
+        XCTAssertEqual(ultra.overviewPlanName, "Ultra")
+        XCTAssertEqual(ultra.effectivePlanType, "Google AI Ultra")
+        XCTAssertEqual(account(id: "d", provider: "claude", plan: "专业版").overviewPlanName, "Pro")
+    }
+
     func testOverviewPrefersTheWeeklyQuotaIncludingZero() {
         let fiveHour = window(id: "code-5h", label: "5h", remaining: 85)
         let exhausted = window(id: "code-7d", label: "7d", remaining: 0, usable: false)
@@ -169,6 +202,7 @@ final class DashboardMetricsTests: XCTestCase {
     private func account(
         id: String,
         provider: String,
+        plan: String? = nil,
         primary: QuotaWindow? = nil,
         weekly: QuotaWindow? = nil,
         additional: [QuotaWindow] = [],
@@ -182,6 +216,7 @@ final class DashboardMetricsTests: XCTestCase {
             name: "\(id).json",
             provider: provider,
             type: provider,
+            planType: plan,
             disabled: disabled,
             unavailable: unavailable
         )

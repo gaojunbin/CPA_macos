@@ -16,6 +16,21 @@ public struct AccountHealthRatio: Equatable, Sendable {
 }
 
 public extension AccountQuota {
+    /// Short names for the overview only. Account details retain the reported plan.
+    var overviewPlanName: String? {
+        guard let plan = effectivePlanType else { return nil }
+        switch plan.lowercased() {
+        case "unknown", "未知", "n/a", "-", "—": return nil
+        case "专业版", "pro", "google ai pro": return "Pro"
+        case "团队版", "team": return "Team"
+        case "免费版", "free": return "Free"
+        case "ultra", "google ai ultra": return "Ultra"
+        case "ultra-lite", "google ai ultra lite": return "Ultra Lite"
+        case "plus", "max", "business", "enterprise": return plan.capitalized
+        default: return plan
+        }
+    }
+
     var isHealthy: Bool {
         let status = auth.status?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         return !isDisabled && !isUnavailable && (errorMessage ?? "").isEmpty
@@ -24,7 +39,23 @@ public extension AccountQuota {
     }
 }
 
+public enum OverviewPlanLabels: Equatable, Sendable {
+    case hidden
+    case shared(String)
+    case perAccount
+}
+
 public extension ProviderPool {
+    var overviewPlanLabels: OverviewPlanLabels {
+        // Include missing values so one known plan never gets attributed to the whole pool.
+        let first = accounts.first?.overviewPlanName
+        let key = first?.lowercased()
+        guard accounts.dropFirst().allSatisfy({ $0.overviewPlanName?.lowercased() == key }) else {
+            return .perAccount
+        }
+        return first.map(OverviewPlanLabels.shared) ?? .hidden
+    }
+
     var healthRatio: AccountHealthRatio {
         AccountHealthRatio(healthy: accounts.filter(\.isHealthy).count, total: accounts.count)
     }
