@@ -2743,7 +2743,7 @@ final class PanelViewController: NSViewController {
         if let models = account.configModels {
             state.detailModels = models
             render()
-        } else if changed {
+        } else if changed && !account.isDisabled {
             loadDetail(refreshQuota: false)
         } else {
             render()
@@ -2852,8 +2852,8 @@ final class PanelViewController: NSViewController {
         row.addArrangedSubview(title)
         row.addArrangedSubview(NSView())
 
-        if account.configModels == nil {
-            let title = account.auth.supportsLiveQuota && !account.isDisabled ? "刷新额度和模型" : "刷新模型"
+        if account.configModels == nil && !account.isDisabled {
+            let title = account.auth.supportsLiveQuota ? "刷新额度和模型" : "刷新模型"
             let refresh = linkButton(title: state.detailRefreshing ? "正在刷新…" : title) { [weak self] in
                 self?.loadDetail(refreshQuota: true)
             }

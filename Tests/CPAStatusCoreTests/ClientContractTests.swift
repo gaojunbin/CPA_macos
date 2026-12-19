@@ -422,6 +422,21 @@ final class ClientContractTests: XCTestCase {
         }
     }
 
+    func testDisabledAccountDetailSkipsModelRequests() async throws {
+        StubURLProtocol.handler = { request in
+            XCTFail("Disabled credentials have no registered models")
+            return StubURLProtocol.jsonResponse(request, status: 200, object: ["models": []])
+        }
+        let client = makeClient()
+        for auth in [
+            AuthFile(id: "one", name: "one.json", provider: "codex", disabled: true),
+            AuthFile(id: "two", name: "two.json", provider: "claude", status: "Disabled")
+        ] {
+            let models = try await client.fetchModels(for: auth)
+            XCTAssertTrue(models.isEmpty)
+        }
+    }
+
     func testSameNameAccountsKeepStablePositionsAcrossBatchesAndSkipDisabledCredentials() async throws {
         StubURLProtocol.handler = { request in
             switch request.url?.path {
@@ -607,6 +622,7 @@ final class ClientContractTests: XCTestCase {
         let unsupported = [
             #"{"provider":"copilot","runtime_only":true,"name":"gh.json","auth_index":"gh-index"}"#,
             #"{"provider":"copilot","quota_plugin_id":"custom","name":"gh.json","auth_index":"gh-index"}"#,
+            #"{"provider":"copilot","quotaPluginId":"custom","name":"gh.json","authIndex":"gh-index"}"#,
             #"{"provider":"meta","runtime_only":true,"name":"meta.json","auth_index":"meta-index"}"#,
             #"{"provider":"kimi-ai","runtimeOnly":true,"name":"kimi.json","auth_index":"kimi-index"}"#
         ]

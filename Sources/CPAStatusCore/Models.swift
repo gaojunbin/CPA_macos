@@ -163,6 +163,7 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         case name
         case provider
         case quotaPluginID = "quota_plugin_id"
+        case quotaPluginIDCamel = "quotaPluginId"
         case runtimeOnly = "runtime_only"
         case runtimeOnlyCamel = "runtimeOnly"
         case oauthProvider = "oauth_provider"
@@ -212,7 +213,10 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         self.name = fallbackName
         self.type = container.lossyString(forKey: .type) ?? ""
         let sourceProvider = container.lossyString(forKey: .provider) ?? type
-        self.hasQuotaPlugin = container.lossyString(forKey: .quotaPluginID)?.isEmpty == false
+        self.hasQuotaPlugin = firstNonEmpty(
+            container.lossyString(forKey: .quotaPluginID),
+            container.lossyString(forKey: .quotaPluginIDCamel)
+        ) != nil
         self.runtimeOnly = container.lossyBool(forKey: .runtimeOnly) ?? container.lossyBool(forKey: .runtimeOnlyCamel) ?? false
         let portal = container.lossyString(forKey: .oauthProvider)
         self.provider = sourceProvider == "kimi" && portal == "kimi-ai" ? "kimi-ai" : sourceProvider

@@ -192,6 +192,7 @@ public struct CLIProxyAPIClient: Sendable {
         guard settings.isConfigured else {
             throw PoolClientError.notConfigured
         }
+        guard !auth.isDisabled else { return [] }
         // Multiple virtual accounts can share a filename; the server also accepts the unique auth ID.
         let queryName = auth.id.isEmpty ? auth.name : auth.id
         let url = try managementURL(path: "/v8/management/credentials/models", parameter: "name", value: queryName)
