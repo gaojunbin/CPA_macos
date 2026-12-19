@@ -101,8 +101,11 @@ public enum UsageParser {
 
     static func devin(_ root: [String: Any], now: Date = Date()) -> UsageSnapshot? {
         guard let status = nested(root, "userStatus", "planStatus") as? [String: Any] else { return nil }
-        func window(_ period: String, label: String) -> QuotaWindow? {
-            let remaining = percentage(status[period + "QuotaRemainingPercent"])
+        // GetUserStatus may also return the plan beside the user status; either copy can hide a window.
+        let plans = [status["planInfo"], root["planInfo"]].compactMap { $0 as? [String: Any] }
+        func allowance(_ period: String, hiddenBy flag: String) -> DevinQuota.Allowance? {
+            // Plans such as Max hide a window that the server still reports, pinned at 100%.
+            if plans.contains(where: { boolValue($0[flag]) == true }) { return nil }
             let rawReset = status[period + "QuotaResetAtUnix"]
             let reset = numberValue(rawReset).flatMap { seconds -> Date? in
                 if let string = rawReset as? String,
@@ -111,17 +114,19 @@ public enum UsageParser {
                 return Date(timeIntervalSince1970: seconds)
             }
             if let reset, reset <= now { return nil }
-            guard remaining != nil || reset != nil else { return nil }
-            return QuotaWindow(
-                id: "devin-" + period, label: label, usedPercent: remaining.map { 100 - $0 },
-                remainingPercent: remaining, resetAfterSeconds: nil, resetAt: reset,
-                period: period == "daily" ? .daily : .weekly
-            )
+            guard let rawRemaining = status[period + "QuotaRemainingPercent"] else {
+                // Proto3 JSON omits a zero, so a window with a reset but no percentage is exhausted.
+                return reset.map { (remaining: 0, reset: $0) }
+            }
+            return percentage(rawRemaining).map { (remaining: $0, reset: reset) }
         }
+        let windows = DevinQuota.windows(
+            daily: allowance("daily", hiddenBy: "hideDailyQuota"),
+            weekly: allowance("weekly", hiddenBy: "hideWeeklyQuota")
+        )
         let usage = UsageSnapshot(
-            planType: firstString(nested(status, "planInfo", "planName") as? String),
-            primary: window("daily", label: "每日额度"), weekly: window("weekly", label: "每周额度"),
-            rawStatus: nil, fetchedAt: now
+            planType: plans.lazy.compactMap { firstString($0["planName"] as? String) }.first,
+            primary: windows.daily, weekly: windows.weekly, rawStatus: nil, fetchedAt: now
         )
         return usage.hasQuotaSignal ? usage : nil
     }

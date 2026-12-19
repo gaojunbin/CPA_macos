@@ -2,6 +2,9 @@ import Foundation
 
 /// Only the public quota observation is retained; refresh responses may also contain credentials.
 public struct DevinQuota: Decodable, Equatable, Sendable {
+    /// The remaining percentage of one quota window and when that window resets.
+    typealias Allowance = (remaining: Double, reset: Date?)
+
     public let observedAt: Date?
     public let plan: String?
     public let planStart: Date?
@@ -27,25 +30,44 @@ public struct DevinQuota: Decodable, Equatable, Sendable {
     }
 
     public func usage(now: Date = Date()) -> UsageSnapshot {
-        UsageSnapshot(
+        let windows = Self.windows(
+            daily: allowance(dailyRemaining, reset: dailyReset, now: now),
+            weekly: allowance(weeklyRemaining, reset: weeklyReset, now: now)
+        )
+        return UsageSnapshot(
             planType: plan,
-            primary: window(id: "devin-daily", label: "每日额度", period: .daily, remaining: dailyRemaining, reset: dailyReset, now: now),
-            weekly: window(id: "devin-weekly", label: "每周额度", period: .weekly, remaining: weeklyRemaining, reset: weeklyReset, now: now),
+            primary: windows.daily,
+            weekly: windows.weekly,
             rawStatus: "server_observation",
             fetchedAt: observedAt ?? now,
             observation: .server(observedAt)
         )
     }
 
-    private func window(
-        id: String, label: String, period: QuotaWindow.Period, remaining: Double?, reset: Date?, now: Date
-    ) -> QuotaWindow? {
+    /// Live and server-observed quota share these windows.
+    /// A daily allowance cannot be spent while the weekly one is exhausted.
+    static func windows(daily: Allowance?, weekly: Allowance?) -> (daily: QuotaWindow?, weekly: QuotaWindow?) {
+        let blocked = weekly.map { $0.remaining <= 0 } ?? false
+        return (
+            daily.map { window(id: "devin-daily", label: "每日额度", period: .daily, allowance: $0, blocked: blocked) },
+            weekly.map { window(id: "devin-weekly", label: "每周额度", period: .weekly, allowance: $0, blocked: false) }
+        )
+    }
+
+    private static func window(
+        id: String, label: String, period: QuotaWindow.Period, allowance: Allowance, blocked: Bool
+    ) -> QuotaWindow {
+        QuotaWindow(
+            id: id, label: label, usedPercent: 100 - allowance.remaining, remainingPercent: allowance.remaining,
+            resetAfterSeconds: nil, resetAt: allowance.reset, period: period,
+            detailText: blocked ? "周限额已用尽" : nil, isUsable: allowance.remaining > 0 && !blocked
+        )
+    }
+
+    private func allowance(_ remaining: Double?, reset: Date?, now: Date) -> Allowance? {
         guard let remaining else { return nil }
         if let reset, reset <= now { return nil }
-        return QuotaWindow(
-            id: id, label: label, usedPercent: 100 - remaining, remainingPercent: remaining,
-            resetAfterSeconds: nil, resetAt: reset, period: period
-        )
+        return (remaining: remaining, reset: reset)
     }
 
     private static func percent(_ value: String?) -> Double? {

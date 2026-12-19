@@ -34,10 +34,9 @@ final class DashboardMetricsTests: XCTestCase {
         XCTAssertEqual(account(id: "monthly", provider: "codex", primary: fiveHour, weekly: monthly).overviewWindow, fiveHour)
 
         let unknownWeekly = QuotaWindow(
-            id: "devin-weekly", label: "每周额度", usedPercent: nil, remainingPercent: nil, resetAfterSeconds: nil, resetAt: nil
+            id: "code-7d", label: "7d", usedPercent: nil, remainingPercent: nil, resetAfterSeconds: nil, resetAt: nil
         )
-        let daily = window(id: "devin-daily", label: "每日额度", remaining: 0, usable: false)
-        XCTAssertEqual(account(id: "devin", provider: "devin", primary: daily, weekly: unknownWeekly).overviewWindow, daily)
+        XCTAssertEqual(account(id: "unknown", provider: "codex", primary: fiveHour, weekly: unknownWeekly).overviewWindow, fiveHour)
 
         let premium = window(id: "copilot-premium", label: "高级请求", remaining: 40)
         XCTAssertEqual(account(id: "copilot", provider: "copilot", primary: premium).overviewWindow, premium)

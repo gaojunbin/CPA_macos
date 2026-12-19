@@ -22,6 +22,69 @@ final class ProviderCompatibilityTests: XCTestCase {
         }
     }
 
+    func testDevinMaxHidesItsDailyQuotaAndAnOmittedWeeklyPercentIsExhausted() throws {
+        let usage = try XCTUnwrap(devinUsage([
+            "planInfo": ["planName": "Max", "hideDailyQuota": true],
+            "dailyQuotaRemainingPercent": 100, "dailyQuotaResetAtUnix": "2000050000",
+            "weeklyQuotaResetAtUnix": "2000300000"
+        ]))
+        XCTAssertEqual(usage.planType, "Max")
+        XCTAssertNil(usage.primary)
+        let weekly = try XCTUnwrap(usage.weekly)
+        XCTAssertEqual(weekly.remainingPercent, 0)
+        XCTAssertEqual(weekly.usedPercent, 100)
+        XCTAssertEqual(weekly.resetAt, Date(timeIntervalSince1970: 2_000_300_000))
+        XCTAssertEqual(weekly.isUsable, false)
+        let account = AccountQuota(auth: AuthFile(id: "devin", name: "devin.json", provider: "devin"), usage: usage, errorMessage: nil)
+        XCTAssertEqual(account.overviewWindow, weekly)
+    }
+
+    func testDevinDailyQuotaIsBlockedWhileTheWeeklyQuotaIsExhausted() throws {
+        let usage = try XCTUnwrap(devinUsage([
+            "planInfo": ["planName": "Pro"],
+            "dailyQuotaRemainingPercent": 60, "dailyQuotaResetAtUnix": "2000050000",
+            "weeklyQuotaResetAtUnix": "2000300000"
+        ]))
+        XCTAssertEqual(usage.primary?.remainingPercent, 60)
+        XCTAssertEqual(usage.primary?.isUsable, false)
+        XCTAssertEqual(usage.primary?.detailText, "周限额已用尽")
+        XCTAssertEqual(usage.weekly?.remainingPercent, 0)
+
+        let available = try XCTUnwrap(devinUsage([
+            "dailyQuotaRemainingPercent": 60, "weeklyQuotaRemainingPercent": "35", "weeklyQuotaResetAtUnix": "2000300000"
+        ]))
+        XCTAssertEqual(available.primary?.isUsable, true)
+        XCTAssertNil(available.primary?.detailText)
+        XCTAssertEqual(available.weekly?.remainingPercent, 35)
+
+        let observed = try JSONDecoder().decode(DevinQuota.self, from: Data(#"{"signals":{"daily_quota_remaining_percent":"40%","weekly_quota_remaining_percent":"0%"}}"#.utf8)).usage()
+        XCTAssertEqual(observed.primary?.isUsable, false)
+        XCTAssertEqual(observed.primary?.detailText, "周限额已用尽")
+    }
+
+    func testDevinWindowsNeedAReadablePercentOrAResetAndHonorEitherPlanCopy() throws {
+        let fromResponse = try XCTUnwrap(devinUsage(
+            ["dailyQuotaRemainingPercent": 100, "weeklyQuotaRemainingPercent": 80, "planInfo": ["planName": "Max"]],
+            response: ["hideDailyQuota": true]
+        ))
+        XCTAssertNil(fromResponse.primary)
+        XCTAssertEqual(fromResponse.weekly?.remainingPercent, 80)
+        XCTAssertEqual(fromResponse.planType, "Max")
+
+        let weeklyHidden = try XCTUnwrap(devinUsage([
+            "planInfo": ["hideWeeklyQuota": true], "dailyQuotaRemainingPercent": 30, "weeklyQuotaResetAtUnix": "2000300000"
+        ]))
+        XCTAssertNil(weeklyHidden.weekly)
+        XCTAssertEqual(weeklyHidden.primary?.isUsable, true)
+
+        for invalid: Any in [NSNull(), "n/a", 101, true] {
+            XCTAssertNil(devinUsage(["weeklyQuotaRemainingPercent": invalid, "weeklyQuotaResetAtUnix": "2000300000"]))
+        }
+        XCTAssertNil(devinUsage(["weeklyQuotaResetAtUnix": "1999990000"]))
+        XCTAssertNil(devinUsage(["weeklyQuotaResetAtUnix": "soon"]))
+        XCTAssertNil(devinUsage(["planInfo": ["planName": "Pro"]]))
+    }
+
     func testProviderFlowsAndRoutingCatalog() {
         XCTAssertFalse(OAuthProvider.devin.usesDeviceFlow)
         XCTAssertNil(OAuthProvider.devin.callbackPort)
@@ -55,5 +118,11 @@ final class ProviderCompatibilityTests: XCTestCase {
         XCTAssertTrue(detail.activeCooldowns.isEmpty)
         XCTAssertFalse(account.isUnavailable)
         XCTAssertEqual(account.overviewWindow?.id, "devin-daily")
+    }
+
+    private func devinUsage(_ planStatus: [String: Any], response plan: [String: Any]? = nil) -> UsageSnapshot? {
+        var root: [String: Any] = ["userStatus": ["planStatus": planStatus]]
+        root["planInfo"] = plan
+        return UsageParser.devin(root, now: Date(timeIntervalSince1970: 2_000_000_000))
     }
 }
