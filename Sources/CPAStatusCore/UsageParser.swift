@@ -76,9 +76,16 @@ public enum UsageParser {
     }
 
     static func copilot(_ root: [String: Any]) -> UsageSnapshot? {
-        guard let premium = nested(root, "quota_snapshots", "premium_interactions") as? [String: Any],
-              boolValue(premium["unlimited"]) != true,
-              let remaining = percentage(premium["percent_remaining"]) else { return nil }
+        guard let premium = nested(root, "quota_snapshots", "premium_interactions") as? [String: Any] else { return nil }
+        if boolValue(premium["unlimited"]) == true {
+            // Unlimited plans report no percentage; show them like unlimited Codex credits instead of failing.
+            let window = QuotaWindow(
+                id: "copilot-premium", label: "高级请求", usedPercent: nil, remainingPercent: nil,
+                resetAfterSeconds: nil, resetAt: nil, displayValue: "无限额"
+            )
+            return UsageSnapshot(planType: firstString(root["copilot_plan"]), primary: window, weekly: nil, rawStatus: nil)
+        }
+        guard let remaining = percentage(premium["percent_remaining"]) else { return nil }
         var amount: String?
         if let left = numberValue(premium["quota_remaining"]), left >= 0, left.isFinite,
            let total = numberValue(premium["entitlement"]), total >= 0, total.isFinite {

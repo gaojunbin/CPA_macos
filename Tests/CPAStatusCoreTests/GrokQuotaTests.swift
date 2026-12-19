@@ -41,11 +41,12 @@ final class GrokQuotaTests: XCTestCase {
                 usage: usage,
                 errorMessage: nil
             )
-            let weekly = try XCTUnwrap(ProviderQuotaMetricKind.xaiWeekly.averagedWindow(in: account))
+            let weekly = try XCTUnwrap(usage.additionalWindows.first { $0.id == "xai-weekly-credits" })
             XCTAssertEqual(weekly.remainingPercent, 100)
             XCTAssertEqual(weekly.amountText, "已用 0.0%")
             XCTAssertNotNil(weekly.resetAt)
-            let monthly = try XCTUnwrap(ProviderQuotaMetricKind.xaiMonthly.averagedWindow(in: account))
+            XCTAssertEqual(account.overviewWindow, weekly)
+            let monthly = try XCTUnwrap(usage.additionalWindows.first { $0.id == "xai-monthly-credits" })
             XCTAssertEqual(monthly.usedPercent, 0)
             XCTAssertEqual(monthly.displayValue, "已用 0.0%")
             XCTAssertEqual(monthly.amountText, "$0.00 / $0.00")
@@ -53,7 +54,6 @@ final class GrokQuotaTests: XCTestCase {
             XCTAssertNil(monthly.isUsable)
             XCTAssertFalse(monthly.isExhausted)
             XCTAssertTrue(account.isHealthy)
-            XCTAssertNil(ProviderQuotaMetricKind.xaiMonthly.remainingPercent(in: account))
         }
     }
 

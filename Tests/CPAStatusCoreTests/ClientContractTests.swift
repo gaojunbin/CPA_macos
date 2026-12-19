@@ -634,7 +634,14 @@ final class ClientContractTests: XCTestCase {
             XCTAssertNil(unavailable.errorMessage)
             XCTAssertTrue(unavailable.isHealthy)
         }
-        XCTAssertNil(UsageParser.copilot(["quota_snapshots": ["premium_interactions": ["unlimited": true, "percent_remaining": 0]]]))
+        let unlimited = try XCTUnwrap(UsageParser.copilot([
+            "copilot_plan": "enterprise",
+            "quota_snapshots": ["premium_interactions": ["unlimited": true, "percent_remaining": 0]]
+        ]))
+        XCTAssertEqual(unlimited.planType, "enterprise")
+        XCTAssertEqual(unlimited.primary?.displayValue, "无限额")
+        XCTAssertNil(unlimited.primary?.remainingPercent)
+        XCTAssertNil(UsageParser.copilot(["quota_snapshots": ["premium_interactions": ["percent_remaining": "n/a"]]]))
     }
 
     func testGoogleUltraVersionAndZeroQuotaOmission() async throws {
@@ -668,17 +675,23 @@ final class ClientContractTests: XCTestCase {
     func testCredentialMetadataAndRecoveryFlags() throws {
         let data = Data("""
         [{"provider":"kimi","oauth_provider":"kimi-ai","requires_sign_in":true},
-         {"provider":"claude","rate_limit_tier":"default_claude_max_20x","quota_blocked":true},
          {"provider":"codex","next_action":"sign_in"},
-         {"provider":"codex","recovery_stage":"quota_blocked"}]
+         {"provider":"codex","recovery_stage":"sign_in_required"},
+         {"provider":"claude","rate_limit_tier":"default_claude_max_20x","status":"active","unavailable":false,
+          "quota_blocked":true,"recovery_stage":"quota_blocked"}]
         """.utf8)
         let accounts = try JSONDecoder().decode([AuthFile].self, from: data)
         XCTAssertEqual(accounts[0].providerKey, "kimi-ai")
-        XCTAssertEqual(accounts[1].planType, "Max 20x")
-        XCTAssertTrue(accounts.allSatisfy(\.unavailable))
-        XCTAssertEqual(accounts[0].statusMessage, accounts[2].statusMessage)
-        XCTAssertEqual(accounts[1].statusMessage, accounts[3].statusMessage)
-        XCTAssertNotEqual(accounts[0].statusMessage, accounts[1].statusMessage)
+        for account in accounts.prefix(3) {
+            XCTAssertTrue(account.unavailable)
+            XCTAssertEqual(account.statusMessage, "需要在当前服务重新登录")
+        }
+        // The server raises quota_blocked for any cooling model, so the credential itself stays healthy.
+        let modelCooldown = AccountQuota(auth: accounts[3], usage: nil, errorMessage: nil)
+        XCTAssertEqual(modelCooldown.auth.planType, "Max 20x")
+        XCTAssertNil(modelCooldown.auth.statusMessage)
+        XCTAssertFalse(modelCooldown.isUnavailable)
+        XCTAssertTrue(modelCooldown.isHealthy)
     }
 
     func testConfigGroupsPreserveInheritanceAndEmptyExclusions() async throws {

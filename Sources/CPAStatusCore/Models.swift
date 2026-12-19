@@ -169,7 +169,6 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         case oauthProvider = "oauth_provider"
         case rateLimitTier = "rate_limit_tier"
         case requiresSignIn = "requires_sign_in"
-        case quotaBlocked = "quota_blocked"
         case recoveryStage = "recovery_stage"
         case nextAction = "next_action"
         case type
@@ -247,17 +246,17 @@ public struct AuthFile: Decodable, Identifiable, Equatable, Sendable {
         )
         self.note = container.lossyString(forKey: .note)
         self.status = container.lossyString(forKey: .status)
-        let stage = container.lossyString(forKey: .recoveryStage)
+        // `quota_blocked` is ignored on purpose: the server raises it for any model-level cooldown,
+        // while the credential keeps serving its other models.
         let requiresLogin = container.lossyBool(forKey: .requiresSignIn) == true ||
-            container.lossyString(forKey: .nextAction) == "sign_in" || stage == "sign_in_required"
-        let quotaBlocked = container.lossyBool(forKey: .quotaBlocked) == true || stage == "quota_blocked"
+            container.lossyString(forKey: .nextAction) == "sign_in" ||
+            container.lossyString(forKey: .recoveryStage) == "sign_in_required"
         self.statusMessage = firstNonEmpty(
             container.lossyString(forKey: .statusMessage),
-            requiresLogin ? "需要在当前服务重新登录" : nil,
-            quotaBlocked ? "服务端额度受限" : nil
+            requiresLogin ? "需要在当前服务重新登录" : nil
         )
         self.disabled = container.lossyBool(forKey: .disabled) ?? false
-        self.unavailable = container.lossyBool(forKey: .unavailable) == true || requiresLogin || quotaBlocked
+        self.unavailable = container.lossyBool(forKey: .unavailable) == true || requiresLogin
     }
 }
 
@@ -390,13 +389,14 @@ public struct AccountQuota: Identifiable, Equatable, Sendable {
         usage?.weekly?.remainingPercent
     }
 
-    /// Prefer the primary quota, then the next period with a reported percentage.
+    /// Prefer the weekly quota, even when a shorter window is reported, then the first period with a percentage.
     public var overviewWindow: QuotaWindow? {
         guard !isDisabled else { return nil }
-        return quotaWindows.first { window in
+        let reported = quotaWindows.filter { window in
             guard let remaining = window.remainingPercent else { return false }
             return (0...100).contains(remaining)
         }
+        return reported.first(where: \.isWeeklyQuota) ?? reported.first
     }
 
     public var lowestRemainingPercent: Double? {

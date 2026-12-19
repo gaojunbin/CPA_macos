@@ -54,7 +54,6 @@ final class ProviderCompatibilityTests: XCTestCase {
         XCTAssertFalse(detail.quotaExceeded)
         XCTAssertTrue(detail.activeCooldowns.isEmpty)
         XCTAssertFalse(account.isUnavailable)
-        XCTAssertEqual(ProviderQuotaMetricKind.devinDaily.remainingPercent(in: account), 0)
-        XCTAssertEqual(ProviderQuotaMetricKind.metrics(for: "devin"), [.devinDaily, .devinWeekly])
+        XCTAssertEqual(account.overviewWindow?.id, "devin-daily")
     }
 }

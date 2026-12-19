@@ -2,16 +2,48 @@ import XCTest
 @testable import CPAStatusCore
 
 final class DashboardMetricsTests: XCTestCase {
-    func testOverviewShowsTheFirstReportedPeriodIncludingZero() {
-        let primary = window(id: "rolling", label: "5h", remaining: 85)
-        let exhausted = window(id: "weekly", label: "7d", remaining: 0, usable: false)
-        let both = account(id: "one", provider: "codex", primary: primary, weekly: exhausted)
-        XCTAssertEqual(both.overviewWindow, primary)
-        XCTAssertEqual(account(id: "two", provider: "codex", weekly: exhausted).overviewWindow, exhausted)
-        XCTAssertEqual(account(id: "three", provider: "claude", additional: [primary]).overviewWindow, primary)
-        XCTAssertNil(account(id: "four", provider: "claude", primary: primary, disabled: true).overviewWindow)
-        XCTAssertNil(account(id: "five", provider: "codex-api-key").overviewWindow)
-        XCTAssertNil(account(id: "six", provider: "codex", error: "offline").overviewWindow)
+    func testOverviewPrefersTheWeeklyQuotaIncludingZero() {
+        let fiveHour = window(id: "code-5h", label: "5h", remaining: 85)
+        let exhausted = window(id: "code-7d", label: "7d", remaining: 0, usable: false)
+        XCTAssertEqual(account(id: "codex", provider: "codex", primary: fiveHour, weekly: exhausted).overviewWindow, exhausted)
+
+        let claudeWeekly = window(id: "claude-seven-day", label: "7 天限额", remaining: 70)
+        let claude = account(id: "claude", provider: "claude", additional: [
+            window(id: "claude-five-hour", label: "5 小时限额", remaining: 90),
+            window(id: "claude-seven-day-opus", label: "7 天 Opus", remaining: 10),
+            claudeWeekly
+        ])
+        XCTAssertEqual(claude.overviewWindow, claudeWeekly)
+
+        let grokWeekly = window(id: "xai-weekly-credits", label: "周积分", remaining: 65)
+        let grok = account(id: "grok", provider: "xai", additional: [
+            window(id: "xai-product-grok-code", label: "Grok Code 使用", remaining: 5),
+            window(id: "xai-monthly-credits", label: "月度积分", remaining: 75),
+            grokWeekly
+        ])
+        XCTAssertEqual(grok.overviewWindow, grokWeekly)
+
+        let kimiWeekly = window(id: "kimi-summary", label: "周限额", remaining: 30)
+        let kimi = account(id: "kimi", provider: "kimi", additional: [window(id: "kimi-limit-0", label: "5小时限额", remaining: 95), kimiWeekly])
+        XCTAssertEqual(kimi.overviewWindow, kimiWeekly)
+    }
+
+    func testOverviewFallsBackToTheFirstReportedPeriod() {
+        let fiveHour = window(id: "code-5h", label: "5h", remaining: 85)
+        let monthly = window(id: "code-monthly", label: "月度限额", remaining: 90)
+        XCTAssertEqual(account(id: "monthly", provider: "codex", primary: fiveHour, weekly: monthly).overviewWindow, fiveHour)
+
+        let unknownWeekly = QuotaWindow(
+            id: "devin-weekly", label: "每周额度", usedPercent: nil, remainingPercent: nil, resetAfterSeconds: nil, resetAt: nil
+        )
+        let daily = window(id: "devin-daily", label: "每日额度", remaining: 0, usable: false)
+        XCTAssertEqual(account(id: "devin", provider: "devin", primary: daily, weekly: unknownWeekly).overviewWindow, daily)
+
+        let premium = window(id: "copilot-premium", label: "高级请求", remaining: 40)
+        XCTAssertEqual(account(id: "copilot", provider: "copilot", primary: premium).overviewWindow, premium)
+        XCTAssertNil(account(id: "disabled", provider: "codex", weekly: monthly, disabled: true).overviewWindow)
+        XCTAssertNil(account(id: "config", provider: "codex-api-key").overviewWindow)
+        XCTAssertNil(account(id: "offline", provider: "codex", error: "offline").overviewWindow)
     }
 
     func testDetailRefreshUpdatesOnlyMatchingCredentialAndPreservesPoolTimestamp() {
@@ -88,113 +120,7 @@ final class DashboardMetricsTests: XCTestCase {
         XCTAssertTrue(healthyButEmpty.isHealthy, "Low or exhausted quota is not a connection-health warning")
     }
 
-    func testCodexPoolAveragesFiveHourAndSevenDayAcrossAccounts() throws {
-        let first = account(
-            id: "codex-a",
-            provider: "codex",
-            primary: window(id: "code-5h", label: "5h", remaining: 80),
-            weekly: window(id: "code-7d", label: "7d", remaining: 60)
-        )
-        let second = account(
-            id: "codex-b",
-            provider: "codex",
-            primary: window(id: "code-5h", label: "5h", remaining: 40),
-            weekly: window(id: "code-7d", label: "7d", remaining: 20)
-        )
-        let monthlyOnly = account(
-            id: "codex-monthly",
-            provider: "codex",
-            weekly: window(id: "code-monthly", label: "月度限额", remaining: 90)
-        )
-        let pool = ProviderPool(
-            provider: ProviderCatalog.info(for: "codex"),
-            accounts: [first, second, monthlyOnly]
-        )
-
-        let fiveHour = try XCTUnwrap(pool.quotaAverages.first { $0.kind == .codexFiveHour })
-        let sevenDay = try XCTUnwrap(pool.quotaAverages.first { $0.kind == .codexSevenDay })
-        XCTAssertEqual(fiveHour.remainingPercent, 60)
-        XCTAssertEqual(fiveHour.contributingAccounts, 2)
-        XCTAssertEqual(sevenDay.remainingPercent, 40)
-        XCTAssertEqual(sevenDay.contributingAccounts, 2)
-    }
-
-    func testAntigravityAveragesEachAccountBeforeThePool() throws {
-        let first = account(
-            id: "ag-a",
-            provider: "antigravity",
-            additional: [
-                window(id: "antigravity-gemini-pro-5h", label: "Gemini Pro · 5 hour", remaining: 80),
-                window(id: "antigravity-gemini-flash-5h", label: "Gemini Flash · 5h", remaining: 60),
-                window(id: "antigravity-gemini-weekly", label: "Gemini · Weekly", remaining: 50),
-                window(id: "antigravity-claude-gpt-5h", label: "Claude and GPT Models · 5 hour", remaining: 40),
-                window(id: "antigravity-claude-gpt-weekly", label: "Claude and GPT Models · Weekly", remaining: 30)
-            ]
-        )
-        let second = account(
-            id: "ag-b",
-            provider: "antigravity",
-            additional: [
-                window(id: "antigravity-gemini-pro-5h", label: "Gemini · 5h", remaining: 100),
-                window(id: "antigravity-claude-gpt-5h", label: "Claude/GPT · 5h", remaining: 80),
-                window(id: "antigravity-claude-gpt-weekly", label: "Claude/GPT · Weekly", remaining: 70)
-            ]
-        )
-        let pool = ProviderPool(
-            provider: ProviderCatalog.info(for: "antigravity"),
-            accounts: [first, second]
-        )
-
-        func metric(_ kind: ProviderQuotaMetricKind) throws -> ProviderQuotaAverage {
-            try XCTUnwrap(pool.quotaAverages.first { $0.kind == kind })
-        }
-
-        XCTAssertEqual(try metric(.antigravityGeminiFiveHour).remainingPercent, 85)
-        XCTAssertEqual(try metric(.antigravityGeminiFiveHour).contributingAccounts, 2)
-        XCTAssertEqual(try metric(.antigravityGeminiSevenDay).remainingPercent, 50)
-        XCTAssertEqual(try metric(.antigravityGeminiSevenDay).contributingAccounts, 1)
-        XCTAssertEqual(try metric(.antigravityClaudeGPTFiveHour).remainingPercent, 60)
-        XCTAssertEqual(try metric(.antigravityClaudeGPTSevenDay).remainingPercent, 50)
-    }
-
-    func testClaudeAndGrokUseOnlyRequestedHeadlineWindows() throws {
-        let claude = account(
-            id: "claude",
-            provider: "claude",
-            additional: [
-                window(id: "claude-five-hour", label: "5 小时限额", remaining: 90),
-                window(id: "claude-seven-day", label: "7 天限额", remaining: 70),
-                window(id: "claude-seven-day-opus", label: "7 天 Opus", remaining: 10)
-            ]
-        )
-        let grok = account(
-            id: "grok",
-            provider: "xai",
-            additional: [
-                window(id: "xai-weekly-credits", label: "周积分", remaining: 65),
-                window(id: "xai-product-grok-code", label: "Grok Code 使用", remaining: 5),
-                window(id: "xai-pay-as-you-go", label: "按量付费", remaining: 80),
-                window(id: "xai-monthly-credits", label: "月度积分", remaining: 75)
-            ]
-        )
-        let claudePool = ProviderPool(provider: ProviderCatalog.info(for: "claude"), accounts: [claude])
-        let grokPool = ProviderPool(provider: ProviderCatalog.info(for: "xai"), accounts: [grok])
-
-        XCTAssertEqual(
-            claudePool.quotaAverages.compactMap(\.remainingPercent),
-            [90, 70]
-        )
-        XCTAssertEqual(
-            grokPool.quotaAverages.compactMap(\.remainingPercent),
-            [65, 75]
-        )
-        XCTAssertEqual(
-            ProviderQuotaMetricKind.xaiMonthly.averagedWindow(in: grok)?.label,
-            "月积分"
-        )
-    }
-
-    func testCurrentAntigravitySummaryFillsGeminiAndClaudeGPTSlots() throws {
+    func testAntigravityOverviewShowsTheFirstWeeklyBucket() throws {
         let body = """
         {
           "_provider": "antigravity",
@@ -221,24 +147,24 @@ final class DashboardMetricsTests: XCTestCase {
         }
         """
         let usage = try XCTUnwrap(UsageParser.parse(body))
-        let auth = AuthFile(id: "ag", authIndex: "idx-ag", name: "ag.json", provider: "antigravity")
-        let account = AccountQuota(auth: auth, usage: usage, errorMessage: nil)
-
-        let geminiFiveHour = try XCTUnwrap(ProviderQuotaMetricKind.antigravityGeminiFiveHour.averagedWindow(in: account))
+        func bucket(_ id: String) throws -> QuotaWindow {
+            try XCTUnwrap(usage.additionalWindows.first { $0.id == id }, id)
+        }
+        let geminiFiveHour = try bucket("antigravity-gemini-models-gemini-5h")
         XCTAssertEqual(try XCTUnwrap(geminiFiveHour.remainingPercent), 90, accuracy: 0.001)
         XCTAssertEqual(geminiFiveHour.isUsable, true)
-        let geminiWeekly = try XCTUnwrap(ProviderQuotaMetricKind.antigravityGeminiSevenDay.averagedWindow(in: account))
-        XCTAssertEqual(try XCTUnwrap(geminiWeekly.remainingPercent), 40, accuracy: 0.001)
-        XCTAssertEqual(ProviderQuotaMetricKind.antigravityClaudeGPTSevenDay.averagedWindow(in: account)?.remainingPercent, 0)
+        XCTAssertEqual(try bucket("antigravity-claude-and-gpt-models-3p-weekly").remainingPercent, 0)
 
         // A full 5h bucket cannot be used while its group's weekly limit is exhausted.
-        let blocked = try XCTUnwrap(ProviderQuotaMetricKind.antigravityClaudeGPTFiveHour.matchingWindows(in: account).first)
+        let blocked = try bucket("antigravity-claude-and-gpt-models-3p-5h")
         XCTAssertEqual(blocked.remainingPercent, 100)
         XCTAssertEqual(blocked.isUsable, false)
         XCTAssertEqual(blocked.detailText?.hasSuffix("周限额已用尽"), true)
-        XCTAssertEqual(ProviderQuotaMetricKind.antigravityClaudeGPTFiveHour.averagedWindow(in: account)?.isUsable, false)
-        let geminiBucket = try XCTUnwrap(ProviderQuotaMetricKind.antigravityGeminiFiveHour.matchingWindows(in: account).first)
-        XCTAssertEqual(geminiBucket.id, "antigravity-gemini-models-gemini-5h")
+
+        let auth = AuthFile(id: "ag", authIndex: "idx-ag", name: "ag.json", provider: "antigravity")
+        let overview = AccountQuota(auth: auth, usage: usage, errorMessage: nil).overviewWindow
+        XCTAssertEqual(overview, try bucket("antigravity-gemini-models-gemini-weekly"))
+        XCTAssertEqual(try XCTUnwrap(overview?.remainingPercent), 40, accuracy: 0.001)
     }
 
     private func account(
