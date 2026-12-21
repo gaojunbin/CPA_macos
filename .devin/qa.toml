@@ -55,10 +55,11 @@ artifact = "dist/CPA.app"
 launch = "dist/CPA.app/Contents/MacOS/CPA > /tmp/qa/macos-app.log 2>&1 & echo $! > /tmp/qa/app.pid"
 window_sizes = ["1280x800", "980x600"]
 notes = """
-CPA is a menu bar app (LSUIElement): it has no Dock icon and opens no window at launch. Click its menu bar \
-extra (a gear icon until a service is added, then a health symbol with a percentage) to open the popover. The \
-main window (主面板) opens from the popover's 添加服务… or 查看全部账号 buttons, or from the popover's ⋯ (更多) \
-menu → 打开主面板. Window sizes apply to the main window (minimum 980x540); the popover has a fixed width.
+CPA is a menu bar app (LSUIElement): it has no Dock icon. Click its menu bar extra (a gear icon until a \
+service is added, then a health symbol with a percentage) to open the popover. The main window (主面板) opens \
+from the popover's 添加服务… or 查看全部账号 buttons, or from the popover's ⋯ (更多) menu → 打开主面板; without a \
+service, CPA also opens it on 服务 by itself shortly after launch. Window sizes apply to the main window, whose \
+minimum content size is 980x540 (980x572 with the title bar); the popover has a fixed width.
 
 The setup command `bash .devin/qa-setup.sh` quits CPA, starts a local CLIProxyAPI v8.1.34 server at \
 http://127.0.0.1:8317 with the management key qa-management-key, and clears CPA's saved services and Keychain \
@@ -91,8 +92,9 @@ steps = """
 5. Click 账号 in the sidebar and wait up to 30 seconds.
 """
 expect = """
-After step 2 the popover shows 尚未配置服务 and a 添加服务… button. After step 4 the 服务 section lists QA with \
-the address http://127.0.0.1:8317. After step 5 the account list shows the groups Codex · 3 \
+After step 1 the main window opens on 服务 by itself. After step 2 the popover shows 尚未配置服务 and a 添加服务… \
+button. After step 4 the 服务 section lists QA with the host 127.0.0.1 (the row shows only the host; its 编辑… \
+sheet shows the full address http://127.0.0.1:8317). After step 5 the account list shows the groups Codex · 3 \
 (qa-alpha@example.com, qa-keep@example.com, qa-remove@example.com), Claude · 1 (qa-claude@example.com) and \
 qa-compat · 1, and the menu bar extra no longer shows the gear icon.
 """
