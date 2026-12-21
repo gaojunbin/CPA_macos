@@ -1,0 +1,128 @@
+# .devin/qa.toml: validation spec read by the client-validation-devin CLI.
+# Everything Devin needs to know about *what* to validate lives here; *how* lives in the
+# validator protocol shipped with the skill. Keep it factual: commands that work, real screens,
+# expectations a tester can check by looking.
+schema = 1
+
+[product]
+name = "CPA"
+summary = "CPA is a macOS menu bar app (Swift, AppKit and SwiftUI, built with SwiftPM) for CLIProxyAPI servers: its menu bar popover shows account quotas, and its main window (主面板) manages accounts, models, upstream routing, API keys, service profiles and app updates through the server's management API. The interface is Simplified Chinese only."
+repo = ""
+
+[delivery]
+mode = "push"
+scratch_prefix = "client-validation-devin/"
+remote = "origin"
+
+[run]
+default_platforms = ["macos"]
+max_rounds = 5
+timeout_minutes = 90
+poll_seconds = 20
+max_parallel = 1
+reuse_sessions = true
+devin_mode = ""
+max_acu_limit = 0
+fail_on = ["blocker", "critical", "major"]
+record_video = true
+download_videos = false
+
+[release]
+command = []
+auto = false
+
+[secrets]
+devin_secret_names = []
+from_env = []
+
+[layout]
+themes = ["light", "dark"]
+locales = ["zh-Hans"]
+text_scale = ["default"]
+checks = """
+No overlapping or clipped text. No controls outside the window, the popover or the screen.
+Readable contrast in both themes. Icons, quota rings and badges render (no blank boxes).
+Lists scroll to the last item. Sheets, dialogs and alerts fit the window, and their buttons are in Chinese.
+"""
+
+[platforms.macos]
+vm = "macos"
+setup = "bash .devin/qa-setup.sh"
+build = "BUILD_CONFIG=debug ARCHS=arm64 BUILD_DIR=.build Scripts/build_app.sh"
+test = "swift test"
+app_id = "local.cpa.statusbar"
+artifact = "dist/CPA.app"
+launch = "dist/CPA.app/Contents/MacOS/CPA > /tmp/qa/macos-app.log 2>&1 & echo $! > /tmp/qa/app.pid"
+window_sizes = ["1280x800", "980x600"]
+notes = """
+CPA is a menu bar app (LSUIElement): it has no Dock icon and opens no window at launch. Click its menu bar \
+extra (a gear icon until a service is added, then a health symbol with a percentage) to open the popover. The \
+main window (主面板) opens from the popover's 添加服务… or 查看全部账号 buttons, or from the popover's ⋯ (更多) \
+menu → 打开主面板. Window sizes apply to the main window (minimum 980x540); the popover has a fixed width.
+
+The setup command `bash .devin/qa-setup.sh` quits CPA, starts a local CLIProxyAPI v8.1.34 server at \
+http://127.0.0.1:8317 with the management key qa-management-key, and clears CPA's saved services and Keychain \
+items. Re-run it whenever a scenario says so, then launch CPA again. The server's credential files are in \
+/tmp/qa/cpa-server/auths and its log is /tmp/qa/cpa-server/server.log.
+
+Fixture accounts: Codex qa-alpha@example.com, qa-keep@example.com and qa-remove@example.com; Claude \
+qa-claude@example.com; and qa-compat, an OpenAI-compatible config channel defined in the server's config.yaml. \
+Their tokens are fake, so quota requests fail: per-account texts such as 刷新失败 or 暂无额度数据, HTTP 401 \
+errors in account details, and empty quota rings are expected and are not issues.
+
+The interface is Simplified Chinese only and ignores the system language, so the locale dimension has one \
+value. English button titles in CPA's own dialogs (for example Cancel instead of 取消) are visual defects.
+
+Do not start the sign-in flows under 添加账号 (they need real provider accounts) and never click 安装更新: \
+automatic updates are off in the fixture, and installing a release would replace the build under test.
+"""
+
+[[scenarios]]
+id = "first-launch-service"
+title = "First launch: add the QA service"
+priority = "p0"
+platforms = []
+steps = """
+1. Run `bash .devin/qa-setup.sh` from the repository root, then launch CPA with the launch command.
+2. Click CPA's menu bar extra (the gear icon).
+3. In the popover, click 添加服务….
+4. In the main window's 服务 section, click 添加服务…. In the 添加服务 sheet type 名称 "QA", 服务器地址 \
+"http://127.0.0.1:8317" and 管理密钥 "qa-management-key", then click 保存.
+5. Click 账号 in the sidebar and wait up to 30 seconds.
+"""
+expect = """
+After step 2 the popover shows 尚未配置服务 and a 添加服务… button. After step 4 the 服务 section lists QA with \
+the address http://127.0.0.1:8317. After step 5 the account list shows the groups Codex · 3 \
+(qa-alpha@example.com, qa-keep@example.com, qa-remove@example.com), Claude · 1 (qa-claude@example.com) and \
+qa-compat · 1, and the menu bar extra no longer shows the gear icon.
+"""
+
+[[scenarios]]
+id = "menu-bar-popover"
+title = "Menu bar popover"
+priority = "p0"
+platforms = []
+steps = """
+1. With the QA service added (scenario first-launch-service), click CPA's menu bar extra.
+2. Click the ⋯ (更多) button at the top of the popover, look at the menu, then press Escape.
+3. Click 查看全部账号.
+"""
+expect = """
+The popover shows the Codex and Claude quota overview (rings may be empty because the fixture tokens are fake) \
+and a 查看全部账号 button, with no clipped text. The ⋯ menu lists 打开主面板, 检查更新… and 退出 CPA. Step 3 \
+closes the popover and shows the main window on 账号.
+"""
+
+[[scenarios]]
+id = "main-window-sections"
+title = "Every main window section opens"
+priority = "p0"
+platforms = []
+steps = """
+1. With the QA service added, open the main window (popover ⋯ → 打开主面板).
+2. Click each sidebar item in turn: 账号, 添加账号, 模型列表, 上游模型路由, API 密钥, 服务, 软件更新.
+"""
+expect = """
+Each section shows its own content without an error alert, a blank pane or clipped text. API 密钥 lists one key. \
+服务 lists QA. 软件更新 shows the app version and a 检查更新… button.
+"""
