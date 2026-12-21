@@ -517,7 +517,18 @@ private struct AccountDetailPanel: NSViewControllerRepresentable {
     }
 
     func updateNSViewController(_ panel: PanelViewController, context: Context) {
-        panel.showAccount(account, removingID: removingID)
+        guard panel.state.detailAccount?.auth == account.auth else {
+            // Another account shows at once; it has no scroll position to keep.
+            panel.showAccount(account, removingID: removingID)
+            return
+        }
+        // Rebuilding the same account lays the detail out to keep its scroll position, which AppKit
+        // does not allow while SwiftUI updates the panel inside a layout pass.
+        let account = account
+        let removingID = removingID
+        DispatchQueue.main.async { [weak panel] in
+            panel?.showAccount(account, removingID: removingID)
+        }
     }
 
     static func dismantleNSViewController(_ panel: PanelViewController, coordinator: ()) {
