@@ -137,18 +137,21 @@ platforms = []
 steps = """
 1. With the QA service added, open the main window on 账号. If qa-remove@example.com is not listed, repeat \
 scenario first-launch-service first.
-2. Click qa-remove@example.com in the account list, then click the red 移除账号… link in the detail header.
-3. In the confirmation dialog, click 移除.
-4. Right-click qa-keep@example.com in the list, choose 移除账号…, then click 取消 in the dialog.
-5. Click the account in the qa-compat group, then right-click it.
-6. Run `ls /tmp/qa/cpa-server/auths`.
+2. Open 上游模型路由, note its credential counts, then open 账号 again.
+3. Click qa-remove@example.com in the account list, then click the red 移除账号… link in the detail header.
+4. In the confirmation dialog, click 移除.
+5. Right-click qa-keep@example.com in the list, choose 移除账号…, then click 取消 in the dialog.
+6. Click the account in the qa-compat group, then right-click it.
+7. Open 上游模型路由 again.
+8. Run `ls /tmp/qa/cpa-server/auths`.
 """
 expect = """
-Step 2 opens a dialog titled 移除账号“qa-remove@example.com”？ that says the credential file will be deleted \
-from the server and that this cannot be undone, with the buttons 取消 and 移除. After step 3 \
+Step 3 opens a dialog titled 移除账号“qa-remove@example.com”？ that says the credential file will be deleted \
+from the server and that this cannot be undone, with the buttons 取消 and 移除. After step 4 \
 qa-remove@example.com leaves the list within a few seconds, the group header reads Codex · 2, the account that \
-followed it is selected, and no error alert appears. After step 4 qa-keep@example.com is still listed. In step \
-5 the detail shows the badge 配置渠道 and no 移除账号… link, and the context menu has no 移除账号… item. Step 6 \
-lists codex-qa-alpha@example.com.json, codex-qa-keep@example.com.json and claude-qa-claude@example.com.json, \
+followed it is selected, and no error alert appears. After step 5 qa-keep@example.com is still listed. In step \
+6 the detail shows the badge 配置渠道 and no 移除账号… link, and the context menu has no 移除账号… item. In \
+step 7, without restarting CPA, 上游模型路由 counts one credential fewer in total and one Codex credential \
+fewer than in step 2. Step 8 lists codex-qa-alpha@example.com.json, codex-qa-keep@example.com.json and claude-qa-claude@example.com.json, \
 but not codex-qa-remove@example.com.json.
 """

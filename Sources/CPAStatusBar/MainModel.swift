@@ -121,6 +121,13 @@ final class MainModel: ObservableObject {
         panels = [:]
     }
 
+    /// Reloads the kept sections that count credentials, so they stop showing a removed account.
+    private func reloadCredentialPanels() {
+        for screen in [PanelScreen.models, .routing] {
+            panels[screen]?.open(screen)
+        }
+    }
+
     /// Deletes the account's credential file on the server. One removal runs at a time.
     func remove(_ account: AccountQuota) {
         guard account.isRemovable, directory.removingID == nil else { return }
@@ -132,12 +139,16 @@ final class MainModel: ObservableObject {
                 guard let self, self.settings == connection else { return }
                 self.directory.removingID = nil
                 self.directory.moveSelection(awayFrom: account)
+                self.reloadCredentialPanels()
                 self.onAccountRemoved(account, connection)
             } catch {
                 guard let self, self.settings == connection else { return }
                 self.directory.removingID = nil
                 self.directory.removalError = Self.removalMessage(for: error)
-                if Self.isMissingFile(error) { self.onRefresh() }
+                if Self.isMissingFile(error) {
+                    self.reloadCredentialPanels()
+                    self.onRefresh()
+                }
             }
         }
     }

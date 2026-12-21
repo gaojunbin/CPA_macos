@@ -90,7 +90,7 @@ Devin uses `http://127.0.0.1:<server-port>/callback`, so retain the actual callb
 
 ### Remove an account (移除账号)
 
-Select an account under **账号 (Accounts)** in the main window and click **移除账号…** in its detail header, or right-click the account in the list. After you confirm, the app sends `DELETE /v8/management/credentials?name=<file name>`, as the web UI does. The server deletes the credential file along with any virtual credentials derived from it. The account leaves the list at once, the next account is selected, and the service refreshes. Removal cannot be undone; sign in again to restore the account.
+Select an account under **账号 (Accounts)** in the main window and click **移除账号…** in its detail header, or right-click the account in the list. After you confirm, the app sends `DELETE /v8/management/credentials?name=<file name>`, as the web UI does. The server deletes the credential file along with any virtual credentials derived from it. The account leaves the list at once, the next account is selected, and the service refreshes, along with the model list and routing sections. Removal cannot be undone; sign in again to restore the account.
 
 Only credential files can be removed. Config-based channels live in `config.yaml`, and runtime-only (virtual) credentials have no file of their own, so neither offers **移除账号…**. If the server no longer has the file, the app says so and resyncs the list.
 
