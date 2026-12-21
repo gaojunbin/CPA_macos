@@ -82,6 +82,12 @@ private struct MainSidebar: View {
     @ObservedObject var updates: AppUpdateController
 
     var body: some View {
+        LocalState(Optional(model.section), commit: { if let section = $0 { model.section = section } }) { selection in
+            list(selection.keepingSelection())
+        }
+    }
+
+    private func list(_ selection: Binding<MainSection?>) -> some View {
         List(selection: selection) {
             Section("当前服务") {
                 ForEach(MainSection.serviceSections) { row($0) }
@@ -98,10 +104,6 @@ private struct MainSidebar: View {
                 .padding(.top, 14)
                 .padding(.bottom, 6)
         }
-    }
-
-    private var selection: Binding<MainSection?> {
-        Binding(get: { model.section }, set: { if let section = $0 { model.section = section } })
     }
 
     private func row(_ section: MainSection) -> some View {

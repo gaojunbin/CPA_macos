@@ -306,7 +306,7 @@ final class AccountDirectory: ObservableObject {
     }
 
     func update(_ snapshot: PoolSnapshot?) {
-        self.snapshot = snapshot
+        if self.snapshot != snapshot { self.snapshot = snapshot }
         if let provider, snapshot?.providers.contains(where: { $0.id == provider }) != true {
             self.provider = nil
         }
@@ -378,19 +378,25 @@ struct AccountBrowser: View {
         let account = directory.selectedAccount(in: groups)
         HStack(spacing: 0) {
             VStack(spacing: 10) {
-                TextField("搜索账号或套餐", text: $directory.query)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.large)
-                    .padding(.horizontal, 12)
-                Picker("服务商", selection: $directory.provider) {
-                    Text("全部服务商").tag(String?.none)
-                    ForEach(directory.snapshot?.providers ?? []) { pool in
-                        Text(pool.provider.displayName).tag(Optional(pool.id))
-                    }
+                LocalState(directory.query, commit: { directory.query = $0 }) { query in
+                    TextField("搜索账号或套餐", text: query)
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .padding(.horizontal, 12)
                 }
-                .labelsHidden()
-                .padding(.horizontal, 12)
-                sidebar(groups, selected: account?.browserKey)
+                LocalState(directory.provider, commit: { directory.provider = $0 }) { provider in
+                    Picker("服务商", selection: provider) {
+                        Text("全部服务商").tag(String?.none)
+                        ForEach(directory.snapshot?.providers ?? []) { pool in
+                            Text(pool.provider.displayName).tag(Optional(pool.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .padding(.horizontal, 12)
+                }
+                LocalState(account?.browserKey, commit: { if let key = $0 { directory.selection = key } }) { selection in
+                    sidebar(groups, selection: selection.keepingSelection(), selected: account?.browserKey)
+                }
             }
             .padding(.top, 14)
             .frame(width: 244)
@@ -429,8 +435,8 @@ struct AccountBrowser: View {
         }
         .onDisappear {
             // The dialogs close with the browser, for example when a resync empties the list.
-            directory.removalCandidate = nil
-            directory.removalError = nil
+            if directory.removalCandidate != nil { directory.removalCandidate = nil }
+            if directory.removalError != nil { directory.removalError = nil }
         }
     }
 
@@ -442,16 +448,16 @@ struct AccountBrowser: View {
     private func isPresent<Value>(_ keyPath: ReferenceWritableKeyPath<AccountDirectory, Value?>) -> Binding<Bool> {
         Binding(
             get: { directory[keyPath: keyPath] != nil },
-            set: { if !$0 { directory[keyPath: keyPath] = nil } }
+            set: { if !$0, directory[keyPath: keyPath] != nil { directory[keyPath: keyPath] = nil } }
         )
     }
 
-    private func sidebar(_ groups: [AccountDirectory.Group], selected: AccountKey?) -> some View {
-        let selection = Binding<AccountKey?>(
-            get: { selected },
-            set: { if let key = $0 { directory.selection = key } }
-        )
-        return ScrollViewReader { reader in
+    private func sidebar(
+        _ groups: [AccountDirectory.Group],
+        selection: Binding<AccountKey?>,
+        selected: AccountKey?
+    ) -> some View {
+        ScrollViewReader { reader in
             List(selection: selection) {
                 ForEach(groups) { group in
                     Section("\(group.provider.displayName) · \(group.accounts.count)") {
