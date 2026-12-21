@@ -796,7 +796,7 @@ final class PanelViewController: NSViewController {
             stack.addArrangedSubview(note)
             note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        let synced = label("同步于 \(relativeShort(snapshot.fetchedAt))", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor)
+        let synced = label("同步于 \(relativeShort(snapshot.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor)
         stack.addArrangedSubview(synced)
 
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 310).isActive = true
@@ -2179,7 +2179,7 @@ final class PanelViewController: NSViewController {
         if pool.failedAccounts > 0 {
             add(noteLabel(text: "有 \(pool.failedAccounts) 个账号的模型列表获取失败，结果可能不完整。", color: .systemOrange))
         }
-        stack.addArrangedSubview(label("同步于 \(relativeShort(pool.fetchedAt))", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor))
+        stack.addArrangedSubview(label("同步于 \(relativeShort(pool.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor))
     }
 
     private func filteredModelEntries(_ group: ProviderModelGroup, query: String) -> [PoolModelEntry] {
@@ -3024,9 +3024,14 @@ final class PanelViewController: NSViewController {
     }
 
     private func relativeShort(_ date: Date) -> String {
+        let now = Date()
+        // A sync that has just finished can carry a time a moment ahead of the clock.
+        guard now.timeIntervalSince(date) >= 60 else { return "刚刚" }
         let formatter = RelativeDateTimeFormatter()
+        // The interface is Chinese on every system language.
+        formatter.locale = Locale(identifier: "zh_Hans")
         formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return formatter.localizedString(for: date, relativeTo: now)
     }
 
     private func emptyDashboardView() -> NSView {
