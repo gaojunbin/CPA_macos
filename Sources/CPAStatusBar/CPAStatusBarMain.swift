@@ -947,7 +947,7 @@ final class PanelViewController: NSViewController {
 
         if let baseURL = group.baseURLs.first {
             let displayURL = safeEndpointDisplay(baseURL) ?? "已配置（地址已隐藏）"
-            let endpoint = label("Base URL · \(displayURL)", font: .monospacedSystemFont(ofSize: 9, weight: .regular), color: .tertiaryLabelColor)
+            let endpoint = label("Base URL · \(displayURL)", font: .monospacedSystemFont(ofSize: 10, weight: .regular), color: .secondaryLabelColor)
             endpoint.lineBreakMode = .byTruncatingMiddle
             endpoint.toolTip = displayURL
             stack.addArrangedSubview(endpoint)
@@ -956,7 +956,7 @@ final class PanelViewController: NSViewController {
         if let proxyURL = group.proxyURLs.first {
             let displayURL = safeEndpointDisplay(proxyURL) ?? "已配置（地址已隐藏）"
             let extra = group.proxyURLs.count > 1 ? " · +\(group.proxyURLs.count - 1)" : ""
-            let proxy = label("代理 · \(displayURL)\(extra)", font: .monospacedSystemFont(ofSize: 9, weight: .regular), color: .tertiaryLabelColor)
+            let proxy = label("代理 · \(displayURL)\(extra)", font: .monospacedSystemFont(ofSize: 10, weight: .regular), color: .secondaryLabelColor)
             proxy.lineBreakMode = .byTruncatingMiddle
             proxy.toolTip = ([displayURL] + Array(group.proxyURLs.dropFirst())).joined(separator: "\n")
             stack.addArrangedSubview(proxy)
@@ -964,7 +964,7 @@ final class PanelViewController: NSViewController {
         }
         if let note = group.notes.first {
             let extra = group.notes.count > 1 ? " · +\(group.notes.count - 1)" : ""
-            let noteView = label("备注 · \(note)\(extra)", font: .systemFont(ofSize: 9, weight: .regular), color: .tertiaryLabelColor)
+            let noteView = label("备注 · \(note)\(extra)", font: .systemFont(ofSize: 10, weight: .regular), color: .secondaryLabelColor)
             noteView.lineBreakMode = .byTruncatingTail
             noteView.toolTip = group.notes.joined(separator: "\n")
             stack.addArrangedSubview(noteView)
@@ -2273,12 +2273,12 @@ final class PanelViewController: NSViewController {
         nameLabel.lineBreakMode = .byTruncatingMiddle
         nameStack.addArrangedSubview(nameLabel)
         if let display = entry.model.displayName, display != entry.model.id {
-            let idLabel = label(entry.model.id, font: .monospacedSystemFont(ofSize: 9, weight: .regular), color: .tertiaryLabelColor)
+            let idLabel = label(entry.model.id, font: .monospacedSystemFont(ofSize: 10, weight: .regular), color: .secondaryLabelColor)
             idLabel.lineBreakMode = .byTruncatingMiddle
             nameStack.addArrangedSubview(idLabel)
         }
         if let capabilities = modelCapabilitySummary(entry.model) {
-            let capabilityLabel = label(capabilities, font: .systemFont(ofSize: 9, weight: .medium), color: .tertiaryLabelColor)
+            let capabilityLabel = label(capabilities, font: .systemFont(ofSize: 10, weight: .medium), color: .secondaryLabelColor)
             capabilityLabel.lineBreakMode = .byTruncatingTail
             nameStack.addArrangedSubview(capabilityLabel)
         }
@@ -2869,12 +2869,12 @@ final class PanelViewController: NSViewController {
         nameLabel.lineBreakMode = .byTruncatingMiddle
         nameStack.addArrangedSubview(nameLabel)
         if model.displayName != nil {
-            let idLabel = label(model.id, font: .systemFont(ofSize: 9, weight: .regular), color: .tertiaryLabelColor)
+            let idLabel = label(model.id, font: .systemFont(ofSize: 10, weight: .regular), color: .secondaryLabelColor)
             idLabel.lineBreakMode = .byTruncatingMiddle
             nameStack.addArrangedSubview(idLabel)
         }
         if let capabilities = modelCapabilitySummary(model) {
-            let capabilityLabel = label(capabilities, font: .systemFont(ofSize: 9, weight: .medium), color: .tertiaryLabelColor)
+            let capabilityLabel = label(capabilities, font: .systemFont(ofSize: 10, weight: .medium), color: .secondaryLabelColor)
             capabilityLabel.lineBreakMode = .byTruncatingTail
             nameStack.addArrangedSubview(capabilityLabel)
         }
