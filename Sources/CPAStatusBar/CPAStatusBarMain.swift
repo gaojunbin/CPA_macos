@@ -3132,6 +3132,9 @@ final class PanelViewController: NSViewController {
 
     private func noteLabel(text: String, color: NSColor = .secondaryLabelColor) -> NSView {
         let textLabel = label(text, font: .systemFont(ofSize: 11), color: color)
+        // A truncating break mode keeps a paragraph on one line, so the note would never wrap.
+        textLabel.lineBreakMode = .byWordWrapping
+        textLabel.cell?.truncatesLastVisibleLine = true
         textLabel.maximumNumberOfLines = 2
         textLabel.preferredMaxLayoutWidth = popoverWidth - 60
         return textLabel
