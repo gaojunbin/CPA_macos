@@ -98,6 +98,37 @@ final class DashboardMetricsTests: XCTestCase {
         XCTAssertEqual(updated.replacing(account(id: "deleted", provider: "codex")), updated)
     }
 
+    func testRemovedCredentialLeavesThePoolAtOnce() {
+        let date = Date(timeIntervalSince1970: 1000)
+        let work = account(id: "work", provider: "codex")
+        let home = account(id: "home", provider: "codex")
+        let claude = account(id: "work", provider: "claude")
+        let pool = PoolSnapshot(providers: [
+            ProviderPool(provider: ProviderCatalog.info(for: "codex"), accounts: [work, home], fetchedAt: date),
+            ProviderPool(provider: ProviderCatalog.info(for: "claude"), accounts: [claude], fetchedAt: date)
+        ], fetchedAt: date)
+
+        let removed = pool.removing(work)
+        XCTAssertEqual(removed.accounts, [home, claude])
+        XCTAssertEqual(removed.summary.totalAccounts, 2)
+        XCTAssertEqual(removed.fetchedAt, date)
+        XCTAssertEqual(removed.providers.first?.summary.fetchedAt, date)
+        XCTAssertEqual(removed.removing(claude).providers.map(\.id), ["codex"])
+        XCTAssertEqual(removed.removing(work), removed)
+    }
+
+    func testOnlyCredentialFilesCanBeRemoved() throws {
+        XCTAssertTrue(account(id: "work", provider: "codex", disabled: true).isRemovable)
+        let config = AccountQuota(
+            auth: AuthFile(id: "codex-api-key-0", name: "codex-api-key-0", provider: "codex-api-key"),
+            usage: nil, errorMessage: nil, configModels: []
+        )
+        XCTAssertFalse(config.isRemovable)
+        let json = #"{"id":"gh-virtual","name":"gh.json","provider":"copilot","runtime_only":true}"#
+        let virtual = try JSONDecoder().decode(AuthFile.self, from: Data(json.utf8))
+        XCTAssertFalse(AccountQuota(auth: virtual, usage: nil, errorMessage: nil).isRemovable)
+    }
+
     func testOverlappingRefreshesKeepLatestQuotaAndLatestCredentialStatistics() {
         let auth = AuthFile(id: "work", authIndex: "1", name: "work.json", provider: "codex")
         let start = Date(timeIntervalSince1970: 1000)

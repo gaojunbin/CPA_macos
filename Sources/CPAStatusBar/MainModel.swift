@@ -74,6 +74,8 @@ final class MainModel: ObservableObject {
     var onDeleteProfile: (UUID) -> Void = { _ in }
     /// Receives an account refreshed in the account browser with the connection it used.
     var onAccountRefreshed: (AccountQuota, AppSettings) -> Void = { _, _ in }
+    /// Receives an account whose credential file was deleted, with the connection it used.
+    var onAccountRemoved: (AccountQuota, AppSettings) -> Void = { _, _ in }
 
     private var panels: [PanelScreen: PanelViewController] = [:]
 
@@ -117,5 +119,38 @@ final class MainModel: ObservableObject {
     func resetPanels() {
         panels.values.forEach { $0.close() }
         panels = [:]
+    }
+
+    /// Deletes the account's credential file on the server. One removal runs at a time.
+    func remove(_ account: AccountQuota) {
+        guard account.isRemovable, directory.removingID == nil else { return }
+        let connection = settings
+        directory.removingID = account.id
+        Task { [weak self] in
+            do {
+                try await CLIProxyAPIClient(settings: connection).deleteCredential(named: account.auth.name)
+                guard let self, self.settings == connection else { return }
+                self.directory.removingID = nil
+                self.directory.moveSelection(awayFrom: account)
+                self.onAccountRemoved(account, connection)
+            } catch {
+                guard let self, self.settings == connection else { return }
+                self.directory.removingID = nil
+                self.directory.removalError = Self.removalMessage(for: error)
+                if Self.isMissingFile(error) { self.onRefresh() }
+            }
+        }
+    }
+
+    private static func removalMessage(for error: Error) -> String {
+        if isMissingFile(error) {
+            return "服务器上已没有这个账号的凭证文件，它可能已在其他地方移除。账号列表将重新同步。"
+        }
+        return error.localizedDescription
+    }
+
+    private static func isMissingFile(_ error: Error) -> Bool {
+        if case PoolClientError.httpStatus(404, _) = error { return true }
+        return false
     }
 }

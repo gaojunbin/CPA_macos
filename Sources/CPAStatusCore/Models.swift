@@ -418,6 +418,12 @@ public struct AccountQuota: Identifiable, Equatable, Sendable {
         auth.unavailable || isDisabled || detail?.activeCooldowns.contains(where: { $0.scope == "credential" }) == true
     }
 
+    /// Only credential files can be removed. Config channels live in config.yaml, and
+    /// runtime-only credentials have no file of their own.
+    public var isRemovable: Bool {
+        configModels == nil && !auth.runtimeOnly && !auth.name.isEmpty
+    }
+
     public var effectivePlanType: String? {
         firstNonEmpty(usage?.planType, auth.planType)
     }
@@ -1273,6 +1279,17 @@ public struct PoolSnapshot: Equatable, Sendable {
                     detail: existing.detail ?? account.detail, configModels: existing.configModels
                 )
             }
+            return ProviderPool(provider: pool.provider, accounts: accounts, fetchedAt: pool.summary.fetchedAt)
+        }
+        return PoolSnapshot(providers: updated, fetchedAt: fetchedAt)
+    }
+
+    /// Hides a deleted credential at once. Only a refresh shows what else the server removed with its file.
+    public func removing(_ account: AccountQuota) -> PoolSnapshot {
+        let updated = providers.compactMap { pool -> ProviderPool? in
+            guard pool.id == account.auth.providerKey else { return pool }
+            let accounts = pool.accounts.filter { $0.id != account.id }
+            guard !accounts.isEmpty else { return nil }
             return ProviderPool(provider: pool.provider, accounts: accounts, fetchedAt: pool.summary.fetchedAt)
         }
         return PoolSnapshot(providers: updated, fetchedAt: fetchedAt)

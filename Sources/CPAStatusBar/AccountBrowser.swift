@@ -292,6 +292,11 @@ final class AccountDirectory: ObservableObject {
     @Published var provider: String?
     @Published var query = ""
     @Published var selection: AccountKey?
+    /// The account the remove dialog asks about.
+    @Published var removalCandidate: AccountQuota?
+    /// The account whose credential file is being deleted on the server.
+    @Published var removingID: String?
+    @Published var removalError: String?
 
     /// Opens on a provider or an account and clears an earlier search.
     func show(provider: String?, account: AccountQuota?) {
@@ -311,6 +316,19 @@ final class AccountDirectory: ObservableObject {
     func reset() {
         show(provider: nil, account: nil)
         snapshot = nil
+        removalCandidate = nil
+        removingID = nil
+        removalError = nil
+    }
+
+    /// Shows the next account, else the previous one, in place of a removed account that is on screen.
+    func moveSelection(awayFrom account: AccountQuota) {
+        let groups = groups
+        let key = account.browserKey
+        guard selectedAccount(in: groups)?.browserKey == key else { return }
+        let keys = groups.flatMap(\.accounts).map(\.browserKey)
+        guard let index = keys.firstIndex(of: key) else { return }
+        selection = index + 1 < keys.count ? keys[index + 1] : index > 0 ? keys[index - 1] : nil
     }
 
     struct Group: Identifiable {
@@ -352,6 +370,8 @@ struct AccountBrowser: View {
     @ObservedObject var directory: AccountDirectory
     let settings: AppSettings
     let onRefresh: (AccountQuota) -> Void
+    /// Deletes a confirmed account on the server.
+    let onRemove: (AccountQuota) -> Void
 
     var body: some View {
         let groups = directory.groups
@@ -377,14 +397,53 @@ struct AccountBrowser: View {
             .background(.thinMaterial)
             Divider()
             if let account {
-                AccountDetailPanel(account: account, settings: settings, onRefresh: onRefresh)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                AccountDetailPanel(
+                    account: account,
+                    settings: settings,
+                    removingID: directory.removingID,
+                    onRefresh: onRefresh,
+                    onRemove: { directory.removalCandidate = $0 }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 Label("没有匹配的账号", systemImage: "person.crop.circle.badge.questionmark")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .confirmationDialog(
+            removalTitle,
+            isPresented: isPresent(\.removalCandidate),
+            titleVisibility: .visible,
+            presenting: directory.removalCandidate
+        ) { account in
+            Button("移除", role: .destructive) { onRemove(account) }
+            Button("取消", role: .cancel) {}
+        } message: { account in
+            Text("将从服务器删除凭证文件“\(account.auth.name)”，CLIProxyAPI 将不再使用这个账号。此操作无法撤销，如需恢复请重新添加账号。")
+        }
+        .alert("无法移除账号", isPresented: isPresent(\.removalError), presenting: directory.removalError) { _ in
+            Button("好") {}
+        } message: { message in
+            Text(message)
+        }
+        .onDisappear {
+            // The dialogs close with the browser, for example when a resync empties the list.
+            directory.removalCandidate = nil
+            directory.removalError = nil
+        }
+    }
+
+    private var removalTitle: String {
+        directory.removalCandidate.map { "移除账号“\($0.auth.displayName)”？" } ?? "移除账号？"
+    }
+
+    /// Presents while the value is set and clears it when the dialog closes.
+    private func isPresent<Value>(_ keyPath: ReferenceWritableKeyPath<AccountDirectory, Value?>) -> Binding<Bool> {
+        Binding(
+            get: { directory[keyPath: keyPath] != nil },
+            set: { if !$0 { directory[keyPath: keyPath] = nil } }
+        )
     }
 
     private func sidebar(_ groups: [AccountDirectory.Group], selected: AccountKey?) -> some View {
@@ -412,6 +471,12 @@ struct AccountBrowser: View {
                             .padding(.vertical, 4)
                             .tag(account.browserKey)
                             .help(account.ringDescription)
+                            .contextMenu {
+                                if account.isRemovable {
+                                    Button("移除账号…", role: .destructive) { directory.removalCandidate = account }
+                                        .disabled(directory.removingID != nil)
+                                }
+                            }
                         }
                     }
                 }
@@ -432,18 +497,21 @@ struct AccountBrowser: View {
 private struct AccountDetailPanel: NSViewControllerRepresentable {
     let account: AccountQuota
     let settings: AppSettings
+    let removingID: String?
     let onRefresh: (AccountQuota) -> Void
+    let onRemove: (AccountQuota) -> Void
 
     func makeNSViewController(context: Context) -> PanelViewController {
         let panel = PanelViewController()
         panel.state.screen = .detail
         panel.state.settings = settings
         panel.onAccountRefresh = onRefresh
+        panel.onAccountRemove = onRemove
         return panel
     }
 
     func updateNSViewController(_ panel: PanelViewController, context: Context) {
-        panel.showAccount(account)
+        panel.showAccount(account, removingID: removingID)
     }
 
     static func dismantleNSViewController(_ panel: PanelViewController, coordinator: ()) {

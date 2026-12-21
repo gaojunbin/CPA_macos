@@ -156,6 +156,7 @@ private struct ServiceEditor: View {
                                 delete(profile.id)
                                 dismiss()
                             }
+                            Button("取消", role: .cancel) {}
                         } message: {
                             Text("该服务保存在钥匙串中的管理密钥也会一并删除。")
                         }

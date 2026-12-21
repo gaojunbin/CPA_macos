@@ -437,6 +437,25 @@ final class ClientContractTests: XCTestCase {
         }
     }
 
+    func testCredentialDeletionTargetsTheFileByName() async throws {
+        StubURLProtocol.handler = { request in
+            XCTAssertEqual(request.httpMethod, "DELETE")
+            XCTAssertEqual(request.url?.path, "/v8/management/credentials")
+            XCTAssertEqual(request.url?.query, "name=codex-work%2Bteam@example.com.json")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer management-secret")
+            return StubURLProtocol.jsonResponse(request, status: 200, object: ["status": "ok"])
+        }
+        try await makeClient().deleteCredential(named: "codex-work+team@example.com.json")
+
+        StubURLProtocol.handler = { request in
+            StubURLProtocol.jsonResponse(request, status: 404, object: ["error": "auth file not found"])
+        }
+        do {
+            try await makeClient().deleteCredential(named: "gone.json")
+            XCTFail("A missing file must be reported")
+        } catch PoolClientError.httpStatus(404, _) {}
+    }
+
     func testSameNameAccountsKeepStablePositionsAcrossBatchesAndSkipDisabledCredentials() async throws {
         StubURLProtocol.handler = { request in
             switch request.url?.path {

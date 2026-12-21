@@ -126,3 +126,27 @@ expect = """
 Each section shows its own content without an error alert, a blank pane or clipped text. API 密钥 lists one key. \
 服务 lists QA. 软件更新 shows the app version and a 检查更新… button.
 """
+
+[[scenarios]]
+id = "remove-account"
+title = "Remove an account from the main window"
+priority = "p0"
+platforms = []
+steps = """
+1. With the QA service added, open the main window on 账号. If qa-remove@example.com is not listed, repeat \
+scenario first-launch-service first.
+2. Click qa-remove@example.com in the account list, then click the red 移除账号… link in the detail header.
+3. In the confirmation dialog, click 移除.
+4. Right-click qa-keep@example.com in the list, choose 移除账号…, then click 取消 in the dialog.
+5. Click the account in the qa-compat group, then right-click it.
+6. Run `ls /tmp/qa/cpa-server/auths`.
+"""
+expect = """
+Step 2 opens a dialog titled 移除账号“qa-remove@example.com”？ that says the credential file will be deleted \
+from the server and that this cannot be undone, with the buttons 取消 and 移除. After step 3 \
+qa-remove@example.com leaves the list within a few seconds, the group header reads Codex · 2, the account that \
+followed it is selected, and no error alert appears. After step 4 qa-keep@example.com is still listed. In step \
+5 the detail shows the badge 配置渠道 and no 移除账号… link, and the context menu has no 移除账号… item. Step 6 \
+lists codex-qa-alpha@example.com.json, codex-qa-keep@example.com.json and claude-qa-claude@example.com.json, \
+but not codex-qa-remove@example.com.json.
+"""

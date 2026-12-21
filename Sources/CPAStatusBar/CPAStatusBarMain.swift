@@ -159,6 +159,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         mainModel.onAccountRefreshed = { [weak self] account, connection in
             self?.accountRefreshed(account, connection: connection)
         }
+        mainModel.onAccountRemoved = { [weak self] account, connection in
+            self?.accountRemoved(account, connection: connection)
+        }
     }
 
     @objc private func togglePopover() {
@@ -207,6 +210,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let selectedID { snapshotCache[selectedID] = updated }
         controller.state.snapshot = updated
         publishState()
+    }
+
+    /// Hides the account at once, then reloads: the server also drops credentials derived from its
+    /// file, and a refresh that started before the deletion must not bring the account back.
+    private func accountRemoved(_ account: AccountQuota, connection: AppSettings) {
+        guard controller.state.settings == connection else { return }
+        if let current = controller.state.snapshot {
+            let updated = current.removing(account)
+            if let selectedID { snapshotCache[selectedID] = updated }
+            controller.state.snapshot = updated
+        }
+        refresh()
     }
 
     private func invalidateCurrentService() {
@@ -486,6 +501,8 @@ struct PanelState {
     var detailModelsLoading = false
     var detailModelsError: String?
     var detailRefreshing = false
+    /// The account being removed; other accounts cannot be removed meanwhile.
+    var removingAccountID: String?
     // OAuth login
     var oauth: OAuthFlow?
     // API keys
@@ -514,6 +531,8 @@ final class PanelViewController: NSViewController {
     var onResize: ((NSSize) -> Void)?
     var onOpenAccounts: ((String?, AccountQuota?) -> Void)?
     var onAccountRefresh: ((AccountQuota) -> Void)?
+    /// Asks to remove an account. Only the main window's account browser can remove accounts.
+    var onAccountRemove: ((AccountQuota) -> Void)?
     private var detailTask: Task<Void, Never>?
     private weak var detailScroll: NSScrollView?
     private var overviewHost: NSHostingView<QuotaOverview>?
@@ -2288,8 +2307,9 @@ final class PanelViewController: NSViewController {
 
     // MARK: - Account detail
 
-    func showAccount(_ account: AccountQuota) {
-        guard state.detailAccount != account else { return }
+    func showAccount(_ account: AccountQuota, removingID: String?) {
+        guard state.detailAccount != account || state.removingAccountID != removingID else { return }
+        state.removingAccountID = removingID
         let changed = state.detailAccount?.auth != account.auth
         if changed {
             cancelDetailLoad()
@@ -2412,6 +2432,16 @@ final class PanelViewController: NSViewController {
         row.addArrangedSubview(title)
         row.addArrangedSubview(NSView())
 
+        if onAccountRemove != nil && account.isRemovable {
+            let removing = state.removingAccountID == account.id
+            let remove = linkButton(title: removing ? "正在移除…" : "移除账号…") { [weak self] in
+                self?.onAccountRemove?(account)
+            }
+            remove.font = .systemFont(ofSize: 13, weight: .medium)
+            remove.contentTintColor = .systemRed
+            remove.isEnabled = state.removingAccountID == nil
+            row.addArrangedSubview(remove)
+        }
         if account.configModels == nil && !account.isDisabled {
             let title = account.auth.supportsLiveQuota ? "刷新额度和模型" : "刷新模型"
             let refresh = linkButton(title: state.detailRefreshing ? "正在刷新…" : title) { [weak self] in

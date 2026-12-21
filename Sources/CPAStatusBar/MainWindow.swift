@@ -188,9 +188,12 @@ private struct AccountsSection: View {
                 }
             } else {
                 let settings = model.settings
-                AccountBrowser(directory: directory, settings: settings) { refreshed in
-                    model.onAccountRefreshed(refreshed, settings)
-                }
+                AccountBrowser(
+                    directory: directory,
+                    settings: settings,
+                    onRefresh: { model.onAccountRefreshed($0, settings) },
+                    onRemove: { model.remove($0) }
+                )
             }
         } else if model.isLoading {
             ProgressView("正在同步额度…")

@@ -8,7 +8,7 @@ A menu bar companion for your self-hosted [CLIProxyAPI (CPA)](https://github.com
 
 - **Menu bar overview** — scan compact quota rings grouped by provider, with automatic refresh.
 - **Main window** — click a ring to inspect quota windows, reset times, request statistics, and models. Filter by provider or search by account or plan. Account login, models, routing, API keys, services, and updates live in the same window's sidebar.
-- **Account authorization** — start authorization directly from the app and follow the provider's browser sign-in, without repeatedly opening the CPA web console.
+- **Account management** — add an account through the provider's browser sign-in, or remove one from the main window, without opening the CPA web console.
 - **Multiple servers** — save your CPA connections and switch between them from the menu bar or the main window.
 - **Models and API keys** — browse models and routing, and create, copy, or remove proxy API keys.
 - **Updates** — check, install, and relaunch from one dialog, or let CPA update itself in the background.

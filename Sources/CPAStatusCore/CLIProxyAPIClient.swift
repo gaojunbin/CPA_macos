@@ -203,6 +203,19 @@ public struct CLIProxyAPIClient: Sendable {
         return try JSONDecoder().decode(ModelsResponse.self, from: data).models
     }
 
+    /// Deletes a credential file by name, as the management web UI does. The server also
+    /// drops the virtual credentials it derived from that file.
+    public func deleteCredential(named name: String) async throws {
+        guard settings.isConfigured else {
+            throw PoolClientError.notConfigured
+        }
+        let url = try managementURL(path: "/v8/management/credentials", parameter: "name", value: name)
+        var request = URLRequest(url: url, timeoutInterval: timeout)
+        request.httpMethod = "DELETE"
+        applyManagementHeaders(to: &request)
+        _ = try await data(for: request)
+    }
+
     /// Aggregates the models every enabled account can serve into a per-provider snapshot —
     /// the menu bar equivalent of the proxy's `/v1/models`, but reachable with just the
     /// management key. Disabled accounts are skipped because the server drops them from
