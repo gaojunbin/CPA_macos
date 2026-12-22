@@ -228,7 +228,7 @@ final class AppUpdateController: ObservableObject {
                     self.status = "更新已取消"
                     self.phase = .idle
                 } else {
-                    self.fail(error.localizedDescription)
+                    self.fail(error.userMessage)
                 }
             }
             if self?.taskID == id { self?.task = nil }
@@ -262,7 +262,7 @@ final class AppUpdateController: ObservableObject {
             } catch {
                 self.pending = nil
                 try? FileManager.default.removeItem(at: pending.directory)
-                self.fail("安装失败，当前版本保持不变。\(error.localizedDescription)")
+                self.fail("安装失败，当前版本保持不变。\(error.userMessage)")
             }
         }
     }

@@ -673,7 +673,7 @@ public struct CLIProxyAPIClient: Sendable {
             let usage = try await fetchUsage(auth: auth)
             return AccountQuota(auth: auth, usage: usage, errorMessage: nil, detail: detail)
         } catch {
-            return AccountQuota(auth: auth, usage: auth.isDevin ? detail?.devinQuota?.usage() : nil, errorMessage: error.localizedDescription, detail: detail)
+            return AccountQuota(auth: auth, usage: auth.isDevin ? detail?.devinQuota?.usage() : nil, errorMessage: error.userMessage, detail: detail)
         }
     }
 

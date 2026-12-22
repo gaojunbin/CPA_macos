@@ -389,7 +389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 await MainActor.run {
                     guard generation == self.refreshGeneration else { return }
                     if !(error is CancellationError) {
-                        self.controller.state.errorMessage = error.localizedDescription
+                        self.controller.state.errorMessage = error.userMessage
                     }
                     self.controller.state.isLoading = false
                     self.refreshTask = nil
@@ -1733,7 +1733,7 @@ final class PanelViewController: NSViewController {
         if let poolError = error as? PoolClientError {
             return poolError.errorDescription ?? "出错了"
         }
-        return error.localizedDescription
+        return error.userMessage
     }
 
     // MARK: - API keys
@@ -2361,7 +2361,7 @@ final class PanelViewController: NSViewController {
                 self?.state.detailModels = result
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.state.detailModelsError = error.localizedDescription
+                self?.state.detailModelsError = error.userMessage
             }
             self?.state.detailRefreshing = false
             self?.state.detailModelsLoading = false

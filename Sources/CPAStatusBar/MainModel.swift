@@ -157,7 +157,7 @@ final class MainModel: ObservableObject {
         if isMissingFile(error) {
             return "服务器上已没有这个账号的凭证文件，它可能已在其他地方移除。账号列表将重新同步。"
         }
-        return error.localizedDescription
+        return error.userMessage
     }
 
     private static func isMissingFile(_ error: Error) -> Bool {
