@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Gives a control view state that follows a model value. Lists, pickers and text fields can write
-/// their value while SwiftUI updates them, when an observable object must not publish, so the model
-/// receives a new value only after the update. The state takes the model's value whenever it changes.
+/// Gives views state that follows a model value. Lists write their selection while SwiftUI updates
+/// them, when an observable object must not publish, so the model receives a new value only after the
+/// update. The state takes the model's value whenever the model changes it.
 struct LocalState<Value: Equatable, Content: View>: View {
     private let value: Value
     private let commit: (Value) -> Void
@@ -20,12 +20,5 @@ struct LocalState<Value: Equatable, Content: View>: View {
         content($state)
             .onChange(of: state) { if $0 != value { commit($0) } }
             .onChange(of: value) { state = $0 }
-    }
-}
-
-extension Binding {
-    /// Keeps the current selection when a list tries to clear it.
-    func keepingSelection<Wrapped>() -> Binding<Wrapped?> where Value == Wrapped? {
-        Binding<Wrapped?>(get: { wrappedValue }, set: { if let value = $0 { wrappedValue = value } })
     }
 }

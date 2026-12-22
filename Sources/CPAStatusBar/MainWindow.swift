@@ -38,19 +38,22 @@ private struct MainView: View {
     @ObservedObject var model: MainModel
 
     var body: some View {
-        HStack(spacing: 0) {
-            MainSidebar(model: model, directory: model.directory, updates: model.updates)
-                .frame(width: 220)
-            Divider()
-            content
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // The sidebar and the content follow one section, so a clicked section shows with its highlight.
+        LocalState(model.section, commit: { model.section = $0 }) { section in
+            HStack(spacing: 0) {
+                MainSidebar(model: model, directory: model.directory, updates: model.updates, selection: section)
+                    .frame(width: 220)
+                Divider()
+                content(section.wrappedValue)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(minWidth: 980, minHeight: 540)
     }
 
     @ViewBuilder
-    private var content: some View {
-        switch model.section {
+    private func content(_ section: MainSection) -> some View {
+        switch section {
         case .services:
             ServicesView(model: model)
         case .updates:
@@ -63,7 +66,7 @@ private struct MainView: View {
                 UnconfiguredPlaceholder(model: model)
             }
         case .addAccount, .models, .routing, .apiKeys:
-            if model.settings.isConfigured, let screen = model.section.panelScreen {
+            if model.settings.isConfigured, let screen = section.panelScreen {
                 PanelSection(model: model, screen: screen)
                     .id("\(screen)-\(model.serviceGeneration)")
                     .frame(maxWidth: 760)
@@ -80,15 +83,10 @@ private struct MainSidebar: View {
     @ObservedObject var model: MainModel
     @ObservedObject var directory: AccountDirectory
     @ObservedObject var updates: AppUpdateController
+    @Binding var selection: MainSection
 
     var body: some View {
-        LocalState(Optional(model.section), commit: { if let section = $0 { model.section = section } }) { selection in
-            list(selection.keepingSelection())
-        }
-    }
-
-    private func list(_ selection: Binding<MainSection?>) -> some View {
-        List(selection: selection) {
+        List(selection: Binding<MainSection?>(get: { selection }, set: { if let section = $0 { selection = section } })) {
             Section("当前服务") {
                 ForEach(MainSection.serviceSections) { row($0) }
             }

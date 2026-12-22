@@ -355,9 +355,14 @@ final class AccountDirectory: ObservableObject {
     }
 
     func selectedAccount(in groups: [Group]) -> AccountQuota? {
-        if let selection {
-            for group in groups where group.id == selection.provider {
-                if let account = group.accounts.first(where: { $0.browserKey == selection }) {
+        account(for: selection, in: groups)
+    }
+
+    /// The account with the key when it is listed, else the first listed account.
+    func account(for key: AccountKey?, in groups: [Group]) -> AccountQuota? {
+        if let key {
+            for group in groups where group.id == key.provider {
+                if let account = group.accounts.first(where: { $0.browserKey == key }) {
                     return account
                 }
             }
@@ -374,48 +379,8 @@ struct AccountBrowser: View {
     let onRemove: (AccountQuota) -> Void
 
     var body: some View {
-        let groups = directory.groups
-        let account = directory.selectedAccount(in: groups)
-        HStack(spacing: 0) {
-            VStack(spacing: 10) {
-                LocalState(directory.query, commit: { directory.query = $0 }) { query in
-                    TextField("搜索账号或套餐", text: query)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
-                        .padding(.horizontal, 12)
-                }
-                LocalState(directory.provider, commit: { directory.provider = $0 }) { provider in
-                    Picker("服务商", selection: provider) {
-                        Text("全部服务商").tag(String?.none)
-                        ForEach(directory.snapshot?.providers ?? []) { pool in
-                            Text(pool.provider.displayName).tag(Optional(pool.id))
-                        }
-                    }
-                    .labelsHidden()
-                    .padding(.horizontal, 12)
-                }
-                LocalState(account?.browserKey, commit: { if let key = $0 { directory.selection = key } }) { selection in
-                    sidebar(groups, selection: selection.keepingSelection(), selected: account?.browserKey)
-                }
-            }
-            .padding(.top, 14)
-            .frame(width: 244)
-            .background(.thinMaterial)
-            Divider()
-            if let account {
-                AccountDetailPanel(
-                    account: account,
-                    settings: settings,
-                    removingID: directory.removingID,
-                    onRefresh: onRefresh,
-                    onRemove: { directory.removalCandidate = $0 }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                Label("没有匹配的账号", systemImage: "person.crop.circle.badge.questionmark")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
+        LocalState(directory.selection, commit: { directory.selection = $0 }) { selection in
+            browser(selection)
         }
         .confirmationDialog(
             removalTitle,
@@ -437,6 +402,51 @@ struct AccountBrowser: View {
             // The dialogs close with the browser, for example when a resync empties the list.
             if directory.removalCandidate != nil { directory.removalCandidate = nil }
             if directory.removalError != nil { directory.removalError = nil }
+        }
+    }
+
+    /// The list and the detail follow one selection, so a clicked account shows with its highlight.
+    private func browser(_ selection: Binding<AccountKey?>) -> some View {
+        let groups = directory.groups
+        let account = directory.account(for: selection.wrappedValue, in: groups)
+        let shown = Binding<AccountKey?>(
+            get: { account?.browserKey },
+            set: { if let key = $0 { selection.wrappedValue = key } }
+        )
+        return HStack(spacing: 0) {
+            VStack(spacing: 10) {
+                TextField("搜索账号或套餐", text: $directory.query)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                    .padding(.horizontal, 12)
+                Picker("服务商", selection: $directory.provider) {
+                    Text("全部服务商").tag(String?.none)
+                    ForEach(directory.snapshot?.providers ?? []) { pool in
+                        Text(pool.provider.displayName).tag(Optional(pool.id))
+                    }
+                }
+                .labelsHidden()
+                .padding(.horizontal, 12)
+                sidebar(groups, selection: shown, selected: account?.browserKey)
+            }
+            .padding(.top, 14)
+            .frame(width: 244)
+            .background(.thinMaterial)
+            Divider()
+            if let account {
+                AccountDetailPanel(
+                    account: account,
+                    settings: settings,
+                    removingID: directory.removingID,
+                    onRefresh: onRefresh,
+                    onRemove: { directory.removalCandidate = $0 }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Label("没有匹配的账号", systemImage: "person.crop.circle.badge.questionmark")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
