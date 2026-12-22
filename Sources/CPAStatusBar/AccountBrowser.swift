@@ -379,7 +379,7 @@ struct AccountBrowser: View {
     let onRemove: (AccountQuota) -> Void
 
     var body: some View {
-        LocalState(directory.selection, commit: { directory.selection = $0 }) { selection in
+        LocalState(directory, \.selection) { selection in
             browser(selection)
         }
         .confirmationDialog(

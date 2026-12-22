@@ -39,7 +39,7 @@ private struct MainView: View {
 
     var body: some View {
         // The sidebar and the content follow one section, so a clicked section shows with its highlight.
-        LocalState(model.section, commit: { model.section = $0 }) { section in
+        LocalState(model, \.section) { section in
             HStack(spacing: 0) {
                 MainSidebar(model: model, directory: model.directory, updates: model.updates, selection: section)
                     .frame(width: 220)
