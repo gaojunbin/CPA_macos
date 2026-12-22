@@ -796,7 +796,7 @@ final class PanelViewController: NSViewController {
             stack.addArrangedSubview(note)
             note.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
-        let synced = label("同步于 \(relativeShort(snapshot.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor)
+        let synced = label("同步于 \(syncTime(snapshot.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor)
         stack.addArrangedSubview(synced)
 
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 310).isActive = true
@@ -2179,7 +2179,7 @@ final class PanelViewController: NSViewController {
         if pool.failedAccounts > 0 {
             add(noteLabel(text: "有 \(pool.failedAccounts) 个账号的模型列表获取失败，结果可能不完整。", color: .systemOrange))
         }
-        stack.addArrangedSubview(label("同步于 \(relativeShort(pool.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor))
+        stack.addArrangedSubview(label("同步于 \(syncTime(pool.fetchedAt))", font: .systemFont(ofSize: 10), color: .secondaryLabelColor))
     }
 
     private func filteredModelEntries(_ group: ProviderModelGroup, query: String) -> [PoolModelEntry] {
@@ -3023,15 +3023,13 @@ final class PanelViewController: NSViewController {
         return formatter.string(from: date)
     }
 
-    private func relativeShort(_ date: Date) -> String {
-        let now = Date()
-        // A sync that has just finished can carry a time a moment ahead of the clock.
-        guard now.timeIntervalSince(date) >= 60 else { return "刚刚" }
-        let formatter = RelativeDateTimeFormatter()
-        // The interface is Chinese on every system language.
-        formatter.locale = Locale(identifier: "zh_Hans")
-        formatter.unitsStyle = .short
-        return formatter.localizedString(for: date, relativeTo: now)
+    /// The time of a sync, with its date unless it is today. A shown page is not rebuilt every minute,
+    /// so a relative time would go stale. The interface is Chinese on every system language.
+    private func syncTime(_ date: Date) -> String {
+        let style: Date.FormatStyle = Calendar.current.isDateInToday(date)
+            ? .dateTime.hour().minute()
+            : .dateTime.month().day().hour().minute()
+        return date.formatted(style.locale(Locale(identifier: "zh_Hans")))
     }
 
     private func emptyDashboardView() -> NSView {
