@@ -13,7 +13,7 @@ On first launch, CPA opens its main window on **服务 (Services)**. Click **添
 - **名称 (Name)**, optional; defaults to the host
 - **服务器地址 (Server address)**, for example `https://your-vps.example.com` or `http://127.0.0.1:8317`
 - **管理密钥 (Management key)**, the management password
-- **自动刷新 (Auto-refresh)** interval in minutes
+- **自动刷新 (Auto-refresh)**, in minutes: opening the menu bar popover refreshes the service only when its quotas are at least this old. Nothing refreshes on a timer, and the refresh buttons always reload.
 
 The management password is stored in macOS Keychain. You can add more services and switch between them at any time (see **Multiple services**).
 
@@ -62,7 +62,7 @@ The app can connect to multiple CLIProxyAPI services ("号池" / pools) and swit
 - The popover title and the top of the main window's sidebar double as switchers: click the current service name to pick another service, or choose **管理服务… (Manage services)** to open **服务 (Services)** in the main window.
 - **服务 (Services)** lists every service. Set one as current, edit it, or click **添加服务… (Add service)** to create another. The editor can also delete a service after confirmation. Each service keeps its own endpoint, management password, and refresh interval.
 - Each service's management password is stored separately in the macOS Keychain, keyed per service.
-- The menu bar shows the healthy/total account and channel ratio for the currently selected service. Switching shows that service's last-loaded data instantly while a fresh refresh runs in the background.
+- The menu bar shows the healthy/total account and channel ratio for the currently selected service. Switching shows that service's last-loaded data instantly and refreshes it in the background only when it was never loaded or is older than the service's refresh interval.
 - Upgrading from a single-service build automatically migrates your existing connection into the first service.
 
 ## Account & key management (账号与密钥管理)

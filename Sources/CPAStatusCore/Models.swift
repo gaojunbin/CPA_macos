@@ -1261,6 +1261,13 @@ public struct PoolSnapshot: Equatable, Sendable {
         providers.flatMap(\.accounts)
     }
 
+    /// Whether the quotas are at least `interval` old at `now`. A fetch time in the future, after the
+    /// clock was set back, also counts as stale, so automatic refreshes do not stop until it is reached.
+    public func isStale(after interval: TimeInterval, at now: Date) -> Bool {
+        let age = now.timeIntervalSince(fetchedAt)
+        return age >= interval || age < 0
+    }
+
     /// A single-account refresh should not advance the sync time of the entire service.
     public func replacing(_ account: AccountQuota) -> PoolSnapshot {
         let updated = providers.map { pool in

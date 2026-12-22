@@ -159,3 +159,27 @@ step 7, without restarting CPA, 上游模型路由 counts one credential fewer i
 fewer than in step 2. Step 8 lists codex-qa-alpha@example.com.json, codex-qa-keep@example.com.json and claude-qa-claude@example.com.json, \
 but not codex-qa-remove@example.com.json.
 """
+
+[[scenarios]]
+id = "refresh-on-demand"
+title = "Quotas refresh only on demand"
+priority = "p1"
+platforms = []
+paths = ["Sources/CPAStatusBar/CPAStatusBarMain.swift", "Sources/CPAStatusBar/ServicesView.swift"]
+steps = """
+1. Run `bash .devin/qa-setup.sh`, launch CPA and add the QA service as in scenario first-launch-service steps \
+2-4, but set 自动刷新 to 1 分钟 in the 添加服务 sheet before clicking 保存. Close the main window.
+2. Count the lines in /tmp/qa/cpa-server/server.log that contain "/v8/management/"; each is one request from CPA.
+3. Within 30 seconds of step 1, open and close the menu bar popover three times, then count again.
+4. Leave CPA idle for 3 minutes with the popover and the main window closed, then count again.
+5. Open the popover, wait 10 seconds and count again. Close and reopen the popover at once, then count again.
+6. Click the popover's circular 刷新额度 button twice, 15 seconds apart, then count again.
+7. Open the main window on 服务 and click 编辑… on the QA row.
+"""
+expect = """
+Saving in step 1 makes one full refresh: a burst of /v8/management/ requests that includes POST \
+/v8/management/requests/api-call. Steps 3 and 4 add no requests. In step 5 the first opening adds one refresh \
+burst and the immediate reopening adds none. Each click in step 6 adds a refresh burst. In step 7 the QA row \
+reads 127.0.0.1 · 至少隔 1 分钟自动刷新, and the sheet shows under 自动刷新 the note \
+打开菜单栏面板时，距上次刷新超过这个时间才会自动刷新。刷新按钮随时可用。 without clipping.
+"""

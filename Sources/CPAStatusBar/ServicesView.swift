@@ -52,7 +52,7 @@ struct ServicesView: View {
                 .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(profile.name).fontWeight(.medium)
-                Text("\(profile.displayHost) · 每 \(minutes(profile)) 分钟刷新")
+                Text("\(profile.displayHost) · 至少隔 \(minutes(profile)) 分钟自动刷新")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -132,14 +132,20 @@ private struct ServiceEditor: View {
                 }
                 GridRow {
                     Text("自动刷新")
-                    HStack(spacing: 6) {
-                        TextField("自动刷新", text: $minutes)
-                            .labelsHidden()
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 56)
-                        Stepper("自动刷新", value: stepperMinutes, in: 1...1440)
-                            .labelsHidden()
-                        Text("分钟")
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            TextField("自动刷新", text: $minutes)
+                                .labelsHidden()
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 56)
+                            Stepper("自动刷新", value: stepperMinutes, in: 1...1440)
+                                .labelsHidden()
+                            Text("分钟")
+                        }
+                        Text("打开菜单栏面板时，距上次刷新超过这个时间才会自动刷新。刷新按钮随时可用。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }

@@ -30,7 +30,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: MainWindow?
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = 0
-    private var timer: Timer?
 
     private var selectedProfile: ServiceProfile? {
         profiles.first { $0.id == selectedID }
@@ -61,7 +60,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         if isConfigured {
             refresh()
-            restartTimer()
         } else {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 self.showMain(.services)
@@ -72,7 +70,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         updates.stop()
         refreshTask?.cancel()
-        timer?.invalidate()
         mainModel.resetPanels()
     }
 
@@ -178,9 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let button = statusItem.button else { return }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         NSApp.activate(ignoringOtherApps: true)
-        if isConfigured && refreshTask == nil {
-            refresh()
-        }
+        refreshIfStale()
     }
 
     /// Opens the main window on a section, or where it was left when `section` is nil.
@@ -239,12 +234,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         selectedID = id
         store.setSelectedID(id)
         syncState()
-        // Show the newly selected service's cached snapshot instantly, then refresh.
+        // Show the newly selected service's cached snapshot instantly; reload it only when it is stale.
         controller.state.snapshot = snapshotCache[id]
         controller.state.errorMessage = nil
         publishState()
-        restartTimer()
-        refresh()
+        refreshIfStale()
     }
 
     /// Saves the service editor's draft. Returns the message to show when it cannot be saved.
@@ -302,7 +296,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         syncState()
         publishState()
-        restartTimer()
         if isCurrent {
             refresh()
         }
@@ -328,9 +321,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         syncState()
         publishState()
-        restartTimer()
-        if wasSelected && isConfigured {
-            refresh()
+        if wasSelected {
+            refreshIfStale()
         }
     }
 
@@ -343,15 +335,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return URL(string: raw)?.host ?? baseURL
     }
 
-    private func restartTimer() {
-        timer?.invalidate()
-        guard isConfigured else { return }
-        timer = Timer.scheduledTimer(withTimeInterval: settings.refreshIntervalSeconds, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.refreshTask == nil else { return }
-                self.refresh()
-            }
+    /// Reloads the current service on its own only when its quotas are older than its refresh interval,
+    /// so opening the popover or switching services does not query every account again. Nothing
+    /// refreshes on a timer; the refresh buttons always reload.
+    private func refreshIfStale() {
+        let current = controller.state
+        guard current.settings.isConfigured, refreshTask == nil else { return }
+        if let snapshot = current.snapshot,
+           !snapshot.isStale(after: current.settings.refreshIntervalSeconds, at: Date()) {
+            return
         }
+        refresh()
     }
 
     private func refresh() {
