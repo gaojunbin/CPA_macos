@@ -76,6 +76,10 @@ value. English button titles in CPA's own dialogs (for example Cancel instead of
 
 Do not start the sign-in flows under 添加账号 (they need real provider accounts) and never click 安装更新: \
 automatic updates are off in the fixture, and installing a release would replace the build under test.
+
+Two AppKit behaviours are accepted and are not issues. The main window's lists highlight a clicked row when the \
+mouse button goes down and switch the content when it comes up; keyboard selection switches both at once. AppKit \
+also logs "It's not legal to call -layoutSubtreeIfNeeded on a view which is already being laid out" once per launch.
 """
 
 [[scenarios]]
