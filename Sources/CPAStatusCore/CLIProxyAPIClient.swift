@@ -30,7 +30,8 @@ public enum PoolClientError: LocalizedError, Sendable {
         case .unsupportedServer:
             return "CLIProxyAPI v8.0.0 or later with the management API enabled is required (/v8/management returned 404)."
         case let .httpStatus(status, body):
-            return "HTTP \(status): \(body.prefix(180))"
+            let reason = errorBodySummary(body)
+            return reason.isEmpty ? "HTTP \(status)" : "HTTP \(status): \(reason.prefix(180))"
         case let .invalidResponse(message):
             return "Invalid response: \(message)"
         }
