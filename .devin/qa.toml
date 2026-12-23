@@ -56,7 +56,7 @@ launch = "dist/CPA.app/Contents/MacOS/CPA > /tmp/qa/macos-app.log 2>&1 & echo $!
 window_sizes = ["1280x800", "980x600"]
 notes = """
 CPA is a menu bar app (LSUIElement): it has no Dock icon. Click its menu bar extra (a gear icon until a \
-service is added, then a health symbol with a percentage) to open the popover. The main window (主面板) opens \
+service is added, then a health symbol with the healthy and total account counts, such as 1/4) to open the popover. The main window (主面板) opens \
 from the popover's 添加服务… or 查看全部账号 buttons, or from the popover's ⋯ (更多) menu → 打开主面板; without a \
 service, CPA also opens it on 服务 by itself shortly after launch. Window sizes apply to the main window, whose \
 minimum content size is 980x540 (980x572 with the title bar); the popover has a fixed width.

@@ -19,7 +19,7 @@ struct ServicesView: View {
         Form {
             Section {
                 if model.profiles.isEmpty {
-                    Text("还没有服务。添加 CLIProxyAPI 服务的地址和管理密钥后，CPA 会定时同步账号额度。")
+                    Text("还没有服务。添加 CLIProxyAPI 服务的地址和管理密钥后，CPA 会同步账号额度。")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(model.profiles) { profile in
