@@ -86,7 +86,7 @@ private struct MainSidebar: View {
     @Binding var selection: MainSection
 
     var body: some View {
-        List(selection: Binding<MainSection?>(get: { selection }, set: { if let section = $0 { selection = section } })) {
+        List(selection: Binding<MainSection?>(get: { selection }, set: select)) {
             Section("当前服务") {
                 ForEach(MainSection.serviceSections) { row($0) }
             }
@@ -102,6 +102,14 @@ private struct MainSidebar: View {
                 .padding(.top, 14)
                 .padding(.bottom, 6)
         }
+    }
+
+    /// The list reports a click while SwiftUI updates it, and a section chosen then could stay off screen
+    /// until the next event, so the section changes once the update is over.
+    private func select(_ section: MainSection?) {
+        guard let section else { return }
+        let selection = $selection
+        DispatchQueue.main.async { selection.wrappedValue = section }
     }
 
     private func row(_ section: MainSection) -> some View {
