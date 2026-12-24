@@ -3,7 +3,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="${APP_NAME:-CPA}"
-APP_VARIANT="${APP_VARIANT:-native}"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 export DIST_DIR
 OUTPUT_DIR="${OUTPUT_DIR:-$DIST_DIR/github}"
@@ -18,9 +17,8 @@ usage() {
 Usage: Scripts/package_github_release.sh
 
 Environment:
-  VERSION=1.0.0                 Version used in artifact names and the native
+  VERSION=1.0.0                 Version used in artifact names and the app
                                 bundle. Defaults to the app version.
-  APP_VARIANT=native|jxa        App bundle builder to use. Defaults to native.
   OUTPUT_DIR=dist/github        Directory for release artifacts.
   CODESIGN_IDENTITY=-           Signing identity. Defaults to ad-hoc signing.
   SKIP_CODESIGN=1               Skip signing.
@@ -37,19 +35,7 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-case "$APP_VARIANT" in
-  jxa)
-    "$ROOT_DIR/Scripts/build_jxa_app.sh" >&2
-    ;;
-  native)
-    "$ROOT_DIR/Scripts/build_app.sh" >&2
-    ;;
-  *)
-    echo "Unsupported APP_VARIANT: $APP_VARIANT" >&2
-    echo "Expected 'jxa' or 'native'." >&2
-    exit 2
-    ;;
-esac
+"$ROOT_DIR/Scripts/build_app.sh" >&2
 
 if [[ ! -d "$APP_DIR" ]]; then
   echo "Expected app bundle was not built: $APP_DIR" >&2
@@ -69,12 +55,10 @@ if [[ -z "${VERSION:-}" ]]; then
 fi
 
 VERSION="${VERSION#v}"
-if [[ "$APP_VARIANT" == "native" ]]; then
-  BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Contents/Info.plist")"
-  if [[ "$VERSION" != "$BUNDLE_VERSION" ]]; then
-    echo "Release version does not match the application version." >&2
-    exit 2
-  fi
+BUNDLE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_DIR/Contents/Info.plist")"
+if [[ "$VERSION" != "$BUNDLE_VERSION" ]]; then
+  echo "Release version does not match the application version." >&2
+  exit 2
 fi
 SAFE_VERSION="$(printf "%s" "$VERSION" | tr -c "[:alnum:]._" "-")"
 ARTIFACT_BASENAME="${ARTIFACT_BASENAME:-$APP_NAME-$SAFE_VERSION-macOS}"

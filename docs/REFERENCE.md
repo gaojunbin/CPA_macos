@@ -149,7 +149,7 @@ Update eligibility requires:
 
 GitHub HTTPS and the release asset digest authenticate the repository's download; the default ad-hoc signature verifies bundle integrity, not an independent publisher identity. Developer ID signing and notarization remain separate release steps. The updater does not remove quarantine attributes or request administrator privileges.
 
-Existing versions through 1.3.1 do not contain the updater. Install the first updater-enabled release manually once; subsequent compatible releases can update automatically. The legacy JXA app is outside this update channel.
+Existing versions through 1.3.1 do not contain the updater. Install the first updater-enabled release manually once; subsequent compatible releases can update automatically.
 
 ## First launch
 

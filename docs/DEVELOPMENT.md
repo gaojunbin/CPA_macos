@@ -24,17 +24,10 @@ git diff --check
 
 ## Build a macOS app bundle
 
-The recommended native Swift/AppKit build contains the Liquid Glass dashboard, OAuth quota panels, and upstream routing view. It requires the local Xcode/Command Line Tools license to be accepted:
+The build contains the Liquid Glass dashboard, OAuth quota panels, and upstream routing view. It requires the local Xcode/Command Line Tools license to be accepted:
 
 ```bash
 Scripts/build_app.sh
-open "dist/CPA.app"
-```
-
-For systems that only need the lightweight legacy menu and cannot build Swift, a JXA compatibility bundle is also available:
-
-```bash
-Scripts/build_jxa_app.sh
 open "dist/CPA.app"
 ```
 
@@ -54,11 +47,7 @@ The release files are written to `dist/github/`:
 - `CPA-1.5.1-macOS.zip` as a fallback app bundle archive
 - `CPA-1.5.1-macOS-SHA256.txt` for checksum verification
 
-By default the package script builds universal arm64/x86_64 native bundles, including the installer helper. `VERSION` sets both the embedded app version and release filenames; a mismatch fails packaging. Build intermediates use `/tmp/cpa-macos-build`. Set `BUILD_DIR`, `DIST_DIR`, or `OUTPUT_DIR` to redirect outputs; set `ARCHS=arm64` for a local architecture-only build. To package the JXA fallback bundle instead:
-
-```bash
-APP_VARIANT=jxa VERSION=1.5.1 Scripts/package_github_release.sh
-```
+By default the package script builds universal arm64/x86_64 bundles, including the installer helper. `VERSION` sets both the embedded app version and release filenames; a mismatch fails packaging. Build intermediates use `/tmp/cpa-macos-build`. Set `BUILD_DIR`, `DIST_DIR`, or `OUTPUT_DIR` to redirect outputs; set `ARCHS=arm64` for a local architecture-only build.
 
 Pushing a tag like `v1.0.0` runs the Release workflow and uploads the same assets to the GitHub Release.
 
