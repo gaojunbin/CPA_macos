@@ -2127,7 +2127,7 @@ final class PanelViewController: NSViewController {
         let counts = label(
             "共 \(pool.distinctModelCount) 模型 · \(pool.queriedAccounts) 账号",
             font: .monospacedDigitSystemFont(ofSize: 10, weight: .regular),
-            color: .tertiaryLabelColor
+            color: .readableCaption
         )
         counts.setContentHuggingPriority(.required, for: .horizontal)
         counts.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -2227,9 +2227,9 @@ final class PanelViewController: NSViewController {
         header.addArrangedSubview(label(group.provider.displayName, font: .systemFont(ofSize: 13, weight: .semibold), color: .labelColor))
         if isConfigChannelKey(group.provider.key) {
             let unit = group.accountCount > 1 ? "\(group.accountCount) 个密钥 · " : ""
-            header.addArrangedSubview(label("\(unit)配置渠道", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor))
+            header.addArrangedSubview(label("\(unit)配置渠道", font: .systemFont(ofSize: 10), color: .readableCaption))
         } else if group.accountCount > 1 {
-            header.addArrangedSubview(label("\(group.accountCount) 个账号", font: .systemFont(ofSize: 10), color: .tertiaryLabelColor))
+            header.addArrangedSubview(label("\(group.accountCount) 个账号", font: .systemFont(ofSize: 10), color: .readableCaption))
         }
         header.addArrangedSubview(NSView())
         header.addArrangedSubview(pillLabel("\(entries.count)", color: .secondaryLabelColor))
@@ -2432,7 +2432,7 @@ final class PanelViewController: NSViewController {
                 self?.onAccountRemove?(account)
             }
             remove.font = .systemFont(ofSize: 13, weight: .medium)
-            remove.contentTintColor = .systemRed
+            remove.contentTintColor = .readableDestructive
             remove.isEnabled = state.removingAccountID == nil
             row.addArrangedSubview(remove)
         }
@@ -2442,7 +2442,7 @@ final class PanelViewController: NSViewController {
                 self?.loadDetail(refreshQuota: true)
             }
             refresh.font = .systemFont(ofSize: 13, weight: .medium)
-            refresh.contentTintColor = .controlAccentColor
+            refresh.contentTintColor = .readableLink
             refresh.isEnabled = !state.detailRefreshing
             row.addArrangedSubview(refresh)
         }
