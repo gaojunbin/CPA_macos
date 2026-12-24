@@ -443,10 +443,7 @@ public struct CLIProxyAPIClient: Sendable {
             let root = try await configGroups(path: kind.managementPath, key: kind.rawValue)
             let entries = ConfigChannelSynthesizer.apiKeyEntries(kind: kind, root: root)
             guard !entries.isEmpty else { return ([], nil) }
-            var staticModels: [CPAModelDefinition] = []
-            if entries.contains(where: { $0.overrideModelIDs.isEmpty }) {
-                staticModels = (try? await fetchStaticModelDefinitions(channel: kind.definitionsChannel)) ?? []
-            }
+            let staticModels = (try? await fetchStaticModelDefinitions(channel: kind.definitionsChannel)) ?? []
             return (ConfigChannelSynthesizer.apiKeyAccounts(kind: kind, entries: entries, staticModels: staticModels), nil)
         } catch {
             return ([], Self.isNotFound(error) ? nil : kind.rawValue)
@@ -454,7 +451,7 @@ public struct CLIProxyAPIClient: Sendable {
     }
 
     /// Static default models for a channel (`GET /v8/management/routing/model-definitions/:channel`),
-    /// used for api-key entries that don't override `models`.
+    /// used for api-key entries that don't override `models` and for modalities of those that do.
     public func fetchStaticModelDefinitions(channel: String) async throws -> [CPAModelDefinition] {
         let url = try Self.managementURL(baseURL: settings.baseURL, path: "/v8/management/routing/model-definitions/\(channel)")
         var request = URLRequest(url: url, timeoutInterval: timeout)

@@ -29,9 +29,9 @@ public enum APIKeyChannelKind: String, CaseIterable, Sendable {
         "/v8/management/config/api-keys/" + rawValue.dropLast("-api-key".count)
     }
 
-    /// Channel key for `/v8/management/routing/model-definitions/:channel`, used when an
-    /// entry has no per-key `models` override (the server then serves the channel's
-    /// static default models).
+    /// Channel key for `/v8/management/routing/model-definitions/:channel`, which
+    /// supplies the default models of an entry without a `models` override and the
+    /// modalities of configured models.
     public var definitionsChannel: String {
         switch self {
         case .codex: return "codex"
@@ -503,8 +503,8 @@ public enum ConfigChannelSynthesizer {
 
     /// Turns parsed entries into per-credential accounts. Entries without model
     /// overrides serve `staticModels` (the channel defaults) minus their
-    /// excluded patterns — the same resolution the server applies when
-    /// registering config api-key credentials.
+    /// excluded patterns; overrides inherit missing modalities from them — the same
+    /// resolution the server applies when registering config api-key credentials.
     public static func apiKeyAccounts(
         kind: APIKeyChannelKind,
         entries: [APIKeyChannelEntry],
@@ -525,7 +525,12 @@ public enum ConfigChannelSynthesizer {
                     ? deduplicatedIDs(configuredRoutes.map(\.alias)).map {
                         CPAModelDefinition(id: $0, ownedBy: kind.definitionsChannel)
                     }
-                    : entry.overrideModels
+                    : entry.overrideModels.map { model -> CPAModelDefinition in
+                        let upstreamName = configuredRoutes.first { $0.alias == model.id }?.name ?? model.id
+                        return model.inheritingModalities(from: ConfiguredModelMetadata.catalogModel(
+                            upstreamName: upstreamName, channel: kind.definitionsChannel, in: staticModels
+                        ))
+                    }
                 baseModels = configuredModels.filter { !matchesExcluded($0.id, patterns: entry.excludedPatterns) }
             } else {
                 baseModels = staticModels.filter { !matchesExcluded($0.id, patterns: entry.excludedPatterns) }

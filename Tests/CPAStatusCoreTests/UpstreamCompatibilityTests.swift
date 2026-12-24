@@ -91,6 +91,26 @@ private func validateConfiguredModels(_ check: (Bool, String) throws -> Void) th
         try check(excluded.first?.models.isEmpty == true, "Fully excluded overrides must not restore default models")
         try check(excluded.first?.routes.isEmpty == true, "Fully excluded routes must not remain advertised")
 
+        let inheritedRoot: [String: Any] = [kind.rawValue: [[
+            "prefix": "team",
+            "models": [["name": "catalog-model(high)", "alias": "chat"], ["name": "custom", "alias": "other"]]
+        ]]]
+        let inherited = ConfigChannelSynthesizer.apiKeyAccounts(
+            kind: kind,
+            entries: ConfigChannelSynthesizer.apiKeyEntries(kind: kind, root: inheritedRoot),
+            staticModels: [CPAModelDefinition(
+                id: "catalog-model", displayName: "Catalog Model", contextLength: 200_000,
+                supportedInputModalities: ["text", "image"], supportedOutputModalities: ["text"]
+            )]
+        )
+        try check(inherited[0].models.map(\.id) == ["chat", "team/chat", "other", "team/other"], "Catalog models must not be advertised for overrides")
+        for model in inherited[0].models.prefix(2) {
+            try check(model.supportedInputModalities == ["text", "image"], "Overrides must inherit input modalities by upstream name")
+            try check(model.supportedOutputModalities == ["text"], "Overrides must inherit output modalities by upstream name")
+            try check(model.displayName == "catalog-model(high)" && model.contextLength == nil, "Only modalities are inherited")
+        }
+        try check(inherited[0].models[2].supportedInputModalities.isEmpty, "Unknown upstream models must keep unknown modalities")
+
         let defaults = ConfigChannelSynthesizer.apiKeyAccounts(
             kind: kind,
             entries: [APIKeyChannelEntry(overrideModelIDs: [], excludedPatterns: [], prefix: "team")],
@@ -106,6 +126,20 @@ private func validateConfiguredModels(_ check: (Bool, String) throws -> Void) th
             try check(model.contextLength == 200_000 && model.maxCompletionTokens == 32_000, "Static token limits must remain intact")
             try check(model.supportedInputModalities == ["text", "image"] && model.supportsWebSearch == true, "Static capabilities must remain intact")
             try check(model.description == "Static metadata", "Static descriptions must remain intact")
+        }
+    }
+
+    let variants = ["claude/Claude-Opus-5-6", "claude-opus-5-6[1m]", "claude-opus-5-6-20261201[1m]"]
+    for (kind, resolves) in [(APIKeyChannelKind.claude, true), (.vertex, false)] {
+        let entries = ConfigChannelSynthesizer.apiKeyEntries(
+            kind: kind, root: [kind.rawValue: [["models": variants.map { ["name": $0] }]]]
+        )
+        let family = ConfigChannelSynthesizer.apiKeyAccounts(kind: kind, entries: entries, staticModels: [
+            CPAModelDefinition(id: "claude-opus-5-6", supportedInputModalities: ["text", "image"])
+        ])
+        try check(family[0].models.map(\.id) == variants, "Claude variants must keep their configured IDs")
+        for model in family[0].models {
+            try check(model.supportedInputModalities.isEmpty != resolves, "Only the Claude channel resolves family variants: \(model.id)")
         }
     }
 
